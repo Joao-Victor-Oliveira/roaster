@@ -6,7 +6,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(<!doctype html>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Torrador</title>
 <style>
-:root{--bg:#17120f;--card:#231b16;--line:#3a2e26;--tx:#f3e9e1;--mu:#a8968a;--bt:#e8a33c;--et:#d9534f;--sp:#8ab4f8;--ok:#4caf7a;--warn:#e0b341}
+:root{--bg:#17120f;--card:#231b16;--line:#3a2e26;--tx:#f3e9e1;--mu:#a8968a;--bt:#e8a33c;--et:#d9534f;--sp:#8ab4f8;--ror:#5fd3b0;--ok:#4caf7a;--warn:#e0b341}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px system-ui,sans-serif}
 main{max-width:760px;margin:auto;padding:16px;display:grid;gap:12px}
 h1{font-size:20px;margin:4px 0}.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
@@ -27,11 +27,11 @@ table{width:100%;border-collapse:collapse}td,th{padding:3px;text-align:left;font
 td input{width:100%!important}.legend span{margin-right:12px;font-size:13px}.legend i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:4px}
 .hide{display:none!important}
 </style></head><body><main>
-<h1>☕ Torrador <span id="conn" class="pill">…</span></h1>
+<h1>☕ Torrador <span id="conn" class="pill">…</span> <span id="logger" class="pill hide">só registro</span></h1>
 <div id="fault" class="banner fault hide"></div>
 
 <div class="temps" id="temps">
- <div class="card"><div class="lbl">BT · grão</div><div class="big" id="bt" style="color:var(--bt)">--</div><div class="err" id="bt_err"></div></div>
+ <div class="card"><div class="lbl">BT · grão</div><div class="big" id="bt" style="color:var(--bt)">--</div><div class="lbl">RoR <b id="rornow" style="color:var(--ror)">--</b> °C/min</div><div class="err" id="bt_err"></div></div>
  <div class="card" id="et_card"><div class="lbl">ET · ar</div><div class="big" id="et" style="color:var(--et)">--</div><div class="err" id="et_err"></div></div>
  <div class="card"><div class="lbl">Torra <span id="rprof"></span></div><div class="big" id="rtime">--:--</div>
   <button id="roastbtn" class="go">Iniciar torra</button></div>
@@ -40,19 +40,19 @@ td input{width:100%!important}.legend span{margin-right:12px;font-size:13px}.leg
 <div class="card">
  <div class="row sb">
   <div class="row"><button id="tab_roast" class="sel">Torra</button><button id="tab_live">Ao vivo</button></div>
-  <div class="row lbl"><label><input type="checkbox" id="show_last" checked> última torra</label><label><input type="checkbox" id="show_prof" checked> perfil</label></div>
+  <div class="row lbl"><label><input type="checkbox" id="show_last" checked> última torra</label><label><input type="checkbox" id="show_prof" checked> perfil</label><label>RoR em <select id="rorwin"><option value="1">1 s</option><option value="15" selected>15 s</option><option value="30">30 s</option></select></label></div>
  </div>
  <canvas id="chart" style="margin-top:8px"></canvas>
- <div class="legend lbl"><span><i style="background:var(--bt)"></i>BT</span><span id="lg_et"><i style="background:var(--et)"></i>ET</span><span><i style="background:var(--sp)"></i>alvo</span><span><i style="background:var(--bt);opacity:.35"></i>última torra</span><span><i style="background:rgba(217,83,79,.35);height:8px"></i>resistência</span></div>
+ <div class="legend lbl"><span><i style="background:var(--bt)"></i>BT</span><span id="lg_et"><i style="background:var(--et)"></i>ET</span><span><i style="background:var(--sp)"></i>alvo</span><span><i style="background:var(--ror)"></i>RoR (°C/min, eixo direito)</span><span><i style="background:var(--bt);opacity:.35"></i>última torra</span><span id="lg_heat"><i style="background:rgba(217,83,79,.35);height:8px"></i>resistência</span></div>
 </div>
 
-<div class="card">
+<div class="card" id="fancard">
  <div class="row sb"><b>Fan</b><span><span id="fanv">0</span>% <span class="lbl">aplicado <span id="fanout">0</span>% · ZC <span id="zc">0</span> Hz</span></span></div>
  <input type="range" id="fan" min="0" max="100" step="5" value="0">
  <div class="lbl">Mínimo para aquecer: <span id="fanmin">-</span>% <span id="cooling" class="pill hide">resfriando</span> <span id="fanprof" class="pill hide">controlada pelo perfil</span></div>
 </div>
 
-<div class="card">
+<div class="card" id="heatcard">
  <div class="row sb"><b>Resistência</b><span class="pill" id="ssr">SSR off</span></div>
  <div id="block" class="banner block hide" style="margin:10px 0"></div>
  <div class="row" style="margin:10px 0">
@@ -123,10 +123,11 @@ $('reset').onclick=()=>post('/api/reset');
 $('roastbtn').onclick=()=>{if(S.roasting){if(confirm('Finalizar a torra? Ela será salva como última torra.'))post('/api/roast/stop')}
   else{if(S.mode=='profile'&&!S.prof_id)return alert('Escolha um perfil antes (quadro Perfis → Salvar e usar na torra).');post('/api/roast/start')}};
 $('tab_roast').onclick=()=>{tab='roast';draw()};$('tab_live').onclick=()=>{tab='live';draw()};
-$('show_last').onchange=$('show_prof').onchange=()=>draw();
+$('show_last').onchange=$('show_prof').onchange=$('rorwin').onchange=()=>draw();
 
 function setIfIdle(id,v){if(!editing[id]||Date.now()-editing[id]>1500)$(id).value=v}
 function render(s){S=s;
+  for(const id of['fancard','heatcard','stop','lg_heat'])$(id).classList.toggle('hide',s.logger);$('logger').classList.toggle('hide',!s.logger);
   $('bt').textContent=fmt(s.bt);$('et').textContent=fmt(s.et);$('bt_err').textContent=s.bt_err;$('et_err').textContent=s.et_err;
   $('et_card').classList.toggle('hide',!s.et_on);$('lg_et').classList.toggle('hide',!s.et_on);
   const profRun=s.mode=='profile'&&s.roasting;
@@ -170,6 +171,7 @@ async function poll(){
   try{const s=await api('/api/state',null,'GET');render(s);
     $('conn').textContent='online';$('conn').style.background='var(--ok)';
     live.push([s.uptime,s.bt,s.et,s.heat]);if(live.length>1200)live.shift();
+    {const r=ror(live.slice(-120).map(h=>[h[0],h[1]]));const v=r.length?r[r.length-1][1]:null;$('rornow').textContent=v==null?'--':(v>0?'+':'')+v.toFixed(1)}
     await syncRoast(s);await syncActive(s);
     if(prevRoasting&&!s.roasting)loadLast();prevRoasting=s.roasting;
     draw();
@@ -177,31 +179,48 @@ async function poll(){
   setTimeout(poll,500)}
 
 // ---------- gráfico ----------
+// RoR (rate of rise) em °C/min: diferença entre a leitura atual e a de 'win' segundos antes
+function ror(pts,win){win=win||+$('rorwin').value;const out=[];let j=0;
+  for(let i=0;i<pts.length;i++){const[t,v]=pts[i];if(v==null){out.push([t,null]);continue}
+    while(j<i&&(pts[j][1]==null||pts[j+1][0]<=t-win))j++;
+    const[t0,v0]=pts[j];out.push([t,t-t0>=win&&v0!=null?(v-v0)/(t-t0)*60:null])}
+  return out}
+// series com axis:'r' usam o eixo direito (RoR)
 function drawChart(c,series,bars,xmin){
   const d=devicePixelRatio||1,W=c.clientWidth,H=c.clientHeight;c.width=W*d;c.height=H*d;
   const g=c.getContext('2d');g.scale(d,d);g.clearRect(0,0,W,H);
-  xmin=xmin||0;let xmax=xmin+60,lo=20,hi=100;
-  for(const s of series)for(const p of s.pts){if(p[0]>xmax)xmax=p[0];if(p[1]!=null){lo=Math.min(lo,p[1]);hi=Math.max(hi,p[1])}}
-  hi+=10;const L=32,B=18,x=t=>L+(t-xmin)/(xmax-xmin)*(W-L-6),y=v=>H-B-(v-lo)/(hi-lo)*(H-B-6);
+  const hasR=series.some(s=>s.axis=='r');
+  xmin=xmin||0;let xmax=xmin+60,lo=20,hi=100,rlo=0,rhi=20;
+  for(const s of series)for(const p of s.pts){if(p[0]>xmax)xmax=p[0];if(p[1]==null)continue;
+    if(s.axis=='r'){rlo=Math.min(rlo,p[1]);rhi=Math.max(rhi,p[1])}else{lo=Math.min(lo,p[1]);hi=Math.max(hi,p[1])}}
+  hi+=10;rlo=Math.max(-30,Math.floor(rlo/5)*5);rhi=Math.min(60,Math.ceil(rhi/5)*5);
+  const L=32,R=hasR?30:6,B=18,x=t=>L+(t-xmin)/(xmax-xmin)*(W-L-R),
+    yl=v=>H-B-(v-lo)/(hi-lo)*(H-B-6),yr=v=>H-B-(Math.min(rhi,Math.max(rlo,v))-rlo)/(rhi-rlo)*(H-B-6);
   g.font='11px system-ui';g.lineWidth=1;g.strokeStyle=css('--line');g.fillStyle=css('--mu');
-  for(let v=Math.ceil(lo/50)*50;v<=hi;v+=50){g.beginPath();g.moveTo(L,y(v));g.lineTo(W,y(v));g.stroke();g.fillText(v,2,y(v)+4)}
+  for(let v=Math.ceil(lo/50)*50;v<=hi;v+=50){g.beginPath();g.moveTo(L,yl(v));g.lineTo(W-R,yl(v));g.stroke();g.fillText(v,2,yl(v)+4)}
+  if(hasR){g.fillStyle=css('--ror');const st=rhi-rlo>40?10:5;
+    for(let v=rlo;v<=rhi;v+=st)g.fillText(v,W-R+4,yr(v)+4);
+    if(rlo<0){g.strokeStyle=css('--ror');g.globalAlpha=.3;g.setLineDash([2,3]);g.beginPath();g.moveTo(L,yr(0));g.lineTo(W-R,yr(0));g.stroke();g.globalAlpha=1;g.setLineDash([])}
+    g.fillStyle=css('--mu')}
   const span=xmax-xmin,step=span>1200?300:span>300?60:30;
   for(let t=Math.ceil(xmin/step)*step;t<=xmax;t+=step)g.fillText(fmtT(t-xmin),x(t)-10,H-4);
-  if(bars){g.fillStyle='rgba(217,83,79,.3)';const w=Math.max(1,(W-L)/span);
+  if(bars){g.fillStyle='rgba(217,83,79,.3)';const w=Math.max(1,(W-L-R)/span);
     for(const[t,h]of bars)if(h>0){const hh=h/100*(H-B)*.25;g.fillRect(x(t),H-B-hh,w,hh)}}
-  for(const s of series){g.strokeStyle=s.color;g.globalAlpha=s.alpha||1;g.lineWidth=s.width||2;g.setLineDash(s.dash||[]);
+  for(const s of series){const y=s.axis=='r'?yr:yl;g.strokeStyle=s.color;g.globalAlpha=s.alpha||1;g.lineWidth=s.width||2;g.setLineDash(s.dash||[]);
     g.beginPath();let pen=false;for(const p of s.pts){if(p[1]==null){pen=false;continue}pen?g.lineTo(x(p[0]),y(p[1])):g.moveTo(x(p[0]),y(p[1]));pen=true}g.stroke()}
   g.globalAlpha=1;g.setLineDash([])}
 function draw(){
   $('tab_roast').classList.toggle('sel',tab=='roast');$('tab_live').classList.toggle('sel',tab=='live');
-  const bt=css('--bt'),et=css('--et'),sp=css('--sp'),series=[];
-  if(tab=='live'){if(live.length){series.push({pts:live.map(h=>[h[0],h[1]]),color:bt},{pts:live.map(h=>[h[0],h[2]]),color:et});
+  const bt=css('--bt'),et=css('--et'),sp=css('--sp'),rc=css('--ror'),series=[];
+  if(tab=='live'){if(live.length){const lb=live.map(h=>[h[0],h[1]]);
+    series.push({pts:lb,color:bt},{pts:live.map(h=>[h[0],h[2]]),color:et},{pts:ror(lb),color:rc,width:1.5,axis:'r'});
     drawChart($('chart'),series,live.map(h=>[h[0],h[3]]),live[0][0])}else drawChart($('chart'),[]);return}
-  if($('show_last').checked&&last){series.push({pts:last.rows.map(r=>[r[0],r[1]]),color:bt,alpha:.35});
+  if($('show_last').checked&&last){const lb=last.rows.map(r=>[r[0],r[1]]);
+    series.push({pts:lb,color:bt,alpha:.35},{pts:ror(lb),color:rc,alpha:.35,width:1.5,axis:'r'});
     if(S.et_on)series.push({pts:last.rows.map(r=>[r[0],r[2]]),color:et,alpha:.35})}
   if($('show_prof').checked&&active.pts.length)series.push({pts:active.pts.map(p=>[p[0],p[1]]),color:sp,dash:[6,4],width:1.5,alpha:.7});
-  const r=cur.rows;
-  series.push({pts:r.map(p=>[p[0],p[3]]),color:sp,width:1.5},{pts:r.map(p=>[p[0],p[1]]),color:bt});
+  const r=cur.rows,cb=r.map(p=>[p[0],p[1]]);
+  series.push({pts:r.map(p=>[p[0],p[3]]),color:sp,width:1.5},{pts:cb,color:bt},{pts:ror(cb),color:rc,width:1.5,axis:'r'});
   if(S.et_on)series.push({pts:r.map(p=>[p[0],p[2]]),color:et});
   drawChart($('chart'),series,r.map(p=>[p[0],p[4]]))}
 
@@ -234,7 +253,9 @@ $('pfromlast').onclick=()=>{if(!last||!last.rows.length)return alert('Nenhuma to
   openEditor('','Cópia da última torra',rows.slice(0,24))};
 $('padd').onclick=()=>{const l=ed.rows[ed.rows.length-1]||[0,100,80];ed.rows.push([l[0]+60,l[1]+5,l[2]]);renderEd()};
 $('psave').onclick=async()=>{try{await saveEd()}catch(e){$('pmsg').textContent='Erro: '+e.message}};
-$('puse').onclick=async()=>{try{const id=await saveEd();await post('/api/profile/use',{id});await post('/api/cmd',{mode:'profile'});
+$('puse').onclick=async()=>{try{const id=await saveEd();await post('/api/profile/use',{id});
+  if(S.logger)return $('pmsg').textContent='Salvo e ativado ✓ — no modo só registro o perfil aparece no gráfico como referência.';
+  await post('/api/cmd',{mode:'profile'});
   $('pmsg').textContent='Salvo e ativado ✓ — modo Perfil selecionado, é só iniciar a torra.'}catch(e){$('pmsg').textContent='Erro: '+e.message}};
 $('pdel').onclick=async()=>{if(!ed.id)return $('editor').classList.add('hide');
   if(!confirm('Excluir o perfil "'+$('pname').value+'"?'))return;

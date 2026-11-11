@@ -29,8 +29,8 @@ página web pelo Wi-Fi para operar o torrador pelo celular ou pelo computador.
 
 | Item | Função |
 |---|---|
-| ESP32 DevKit (WROOM-32) | Controle e servidor web. **É a placa atual do projeto.** O ESP32-S3 também é suportado (veja a pinagem). |
-| MAX31855 (×1 por enquanto, até 2) | Leitura do termopar tipo K. **BT** = grão (instalado), **ET** = ar (opcional, futuro). |
+| ESP32-S3 DevKitC-1 | Controle e servidor web. **É a placa atual do projeto.** O ESP32 clássico (WROOM-32) também é suportado (veja a pinagem). |
+| MAX6675 ou MAX31855 (×1 por enquanto, até 2) | Leitura do termopar tipo K. O módulo atual é um **MAX6675** (escolha o chip em `TC_CHIP`). **BT** = grão (instalado), **ET** = ar (opcional, futuro). |
 | Termopar tipo K | Sonda de temperatura. |
 | SSR (relé de estado sólido) | Liga e desliga a **resistência**. Use um SSR com chaveamento em zero-cross (o comum para cargas resistivas). |
 | Módulo de ângulo de fase (dimmer AC com TRIAC + saída zero-cross) | Controla a velocidade da **fan** e informa ao ESP32 a passagem por zero da rede. |
@@ -42,7 +42,7 @@ página web pelo Wi-Fi para operar o torrador pelo celular ou pelo computador.
 
 O firmware escolhe a pinagem sozinho conforme a placa para a qual foi compilado (`src/config.h`).
 
-### ESP32 DevKit (WROOM-32): placa atual
+### ESP32 DevKit (WROOM-32)
 
 | Sinal | GPIO | Liga em | Direção |
 |---|---|---|---|
@@ -65,9 +65,9 @@ O firmware escolhe a pinagem sozinho conforme a placa para a qual foi compilado 
 | 34 a 39 | Só entrada e sem pull-up interno. |
 | 1, 3 | Serial USB (gravação e monitor). |
 
-### ESP32-S3 DevKitC-1 (alternativa)
+### ESP32-S3 DevKitC-1: placa atual
 
-Para compilar para o S3, selecione o ambiente `esp32-s3-devkitc-1` no PlatformIO.
+É o ambiente padrão (`esp32-s3-devkitc-1`). Para o ESP32 clássico, selecione `env:esp32dev` no PlatformIO.
 
 | Sinal | GPIO |
 |---|---|
@@ -180,8 +180,24 @@ WIFI_PASS=SenhaDaSuaRede
 | Variável | Para que serve | Padrão |
 |---|---|---|
 | `WIFI_SSID` / `WIFI_PASS` | Rede onde o torrador se conecta. **Vazio = o ESP32 cria a própria rede.** | vazio |
+| `WIFI_EAP_USER` | Usuário de rede autenticada (WPA2-Enterprise, ex.: eduroam). Preenchido = modo enterprise, e `WIFI_PASS` vira a senha do usuário. | vazio |
+| `WIFI_EAP_IDENTITY` | Identidade externa (algumas redes pedem `anonymous@dominio`). | igual ao usuário |
+| `WIFI_EAP_METHOD` | `PEAP` ou `TTLS` (fase 2 MSCHAPv2). | `PEAP` |
 | `AP_SSID` / `AP_PASS` | Rede criada pelo ESP32 (senha com no mínimo 8 caracteres) | `Torrador` / `torra1234` |
 | `HOSTNAME` | Endereço `http://<HOSTNAME>.local` | `torrador` |
+
+Exemplo de rede de universidade (eduroam):
+
+```ini
+WIFI_SSID=eduroam
+WIFI_EAP_USER=seu.usuario@universidade.br
+WIFI_PASS=SuaSenhaDoUsuario
+WIFI_EAP_METHOD=PEAP
+```
+
+> O certificado do servidor **não é verificado**: uma rede falsa com o mesmo nome poderia capturar a senha.
+> Muitas redes de universidade também isolam os aparelhos entre si; nesse caso o celular não acessa o
+> ESP32 mesmo estando na mesma rede, e o modo AP é a saída.
 
 Sem `.env` o projeto compila mesmo assim, em modo AP. O arquivo é lido por `scripts/load_env.py` na hora
 da compilação, então depois de mudá-lo é só gravar de novo.
@@ -189,14 +205,14 @@ da compilação, então depois de mudá-lo é só gravar de novo.
 ### 3. Gravar
 
 1. Conecte o ESP32 no USB.
-2. Na barra inferior do VS Code, confira se o ambiente é **`env:esp32dev`** (ou `env:esp32-s3-devkitc-1` se a placa for S3).
+2. Na barra inferior do VS Code, confira se o ambiente é **`env:esp32-s3-devkitc-1`** (ou `env:esp32dev` se a placa for o ESP32 clássico).
 3. Clique em **→ Upload**.
 4. Clique em **🔌 Serial Monitor** (115200) para ver o IP e o log.
 
 Pela linha de comando:
 
 ```bash
-pio run -e esp32dev -t upload
+pio run -e esp32-s3-devkitc-1 -t upload
 pio device monitor
 ```
 
@@ -225,12 +241,27 @@ Digite sempre com **`http://`**: o ESP32 não tem https.
 |---|---|
 | **BT / ET** | Temperaturas atuais. Mostra o erro do termopar quando houver (aberto, curto, sem comunicação). |
 | **Torra** | Cronômetro e botão **Iniciar / Finalizar torra**. Funciona em qualquer modo. |
+| **RoR** | *Rate of rise* do BT em °C/min, embaixo da temperatura e no gráfico (curva verde, eixo direito). A janela do cálculo (1, 15 ou 30 s) é escolhida acima do gráfico: 1 s é a diferença entre as duas últimas leituras, bem ruidosa. |
 | **Gráfico** | Aba **Torra**: torra atual (BT, alvo, potência da resistência) com a última torra e o perfil por cima. Aba **Ao vivo**: últimos 10 min. |
 | **Fan** | Velocidade da fan e frequência do zero-cross (deve marcar cerca de 120 Hz). |
 | **Resistência** | Liga/desliga e modo de controle. O aviso amarelo 🔒 diz qual trava está impedindo o aquecimento. |
 | **Perfis** | Criar, editar, salvar, excluir e ativar perfis. |
 | **Última torra salva** | Resumo e download em CSV. |
 | **PARAR AQUECIMENTO** | Desliga a resistência na hora. A fan continua ligada para resfriar. |
+
+### Modo só registro (`LOGGER_ONLY`)
+
+Enquanto o SSR e o módulo da fan não estão instalados, o firmware pode ser usado só para registrar e
+plotar a temperatura: ligue a pipoqueira pelo botão dela e use **Iniciar / Finalizar torra** normalmente.
+Com `LOGGER_ONLY = 1` (padrão atual em `config.h`):
+
+- os pinos da fan e do SSR ficam sempre em LOW e o zero-cross é ignorado;
+- a página mostra o selo **só registro** e esconde os quadros Fan, Resistência e o botão de parada;
+- `/api/cmd` recusa `fan`, `heat`, `mode` e `power` (409);
+- o registro grava `heat` e `fan` como 0;
+- um perfil ativo aparece no gráfico como curva de referência.
+
+Quando instalar a fan e a resistência, mude para `LOGGER_ONLY = 0` e grave de novo.
 
 ### Modos da resistência
 
@@ -294,7 +325,9 @@ Todos os ajustes ficam em `src/config.h`. Os mais usados:
 
 | Constante | Padrão | Descrição |
 |---|---|---|
+| `LOGGER_ONLY` | `1` | Modo só registro: só lê o termopar e plota a torra; fan e resistência sempre desligadas. `0` = firmware completo. |
 | `USE_ET` | `0` | `1` habilita o segundo termopar (ET, ar). |
+| `TC_CHIP` | `6675` | Chip do termopar: `6675` (MAX6675) ou `31855` (MAX31855). Com o chip errado a temperatura sai errada (MAX6675 lido como MAX31855 dá o dobro). |
 | `FAN_MIN_PCT_FOR_HEAT` | `40` | Fan mínima para permitir aquecer. |
 | `FAN_SPINUP_MS` | `2000` | Tempo de aceleração da fan antes de aquecer. |
 | `BT_MAX_C` / `ET_MAX_C` | `250` / `290` | Limites de sobretemperatura. |

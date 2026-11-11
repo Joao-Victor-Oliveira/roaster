@@ -3,7 +3,8 @@
 Import("env")
 import os
 
-KEYS = ("WIFI_SSID", "WIFI_PASS", "AP_SSID", "AP_PASS", "HOSTNAME")
+KEYS = ("WIFI_SSID", "WIFI_PASS", "WIFI_EAP_USER", "WIFI_EAP_IDENTITY", "WIFI_EAP_METHOD",
+        "AP_SSID", "AP_PASS", "HOSTNAME")
 path = os.path.join(env.subst("$PROJECT_DIR"), ".env")
 
 if not os.path.isfile(path):

@@ -11,6 +11,17 @@
 #ifndef WIFI_PASS
 #define WIFI_PASS     ""
 #endif
+// Rede autenticada (WPA2-Enterprise / 802.1X): WIFI_EAP_USER preenchido ativa o modo enterprise,
+// e WIFI_PASS passa a ser a senha do usuário.
+#ifndef WIFI_EAP_USER
+#define WIFI_EAP_USER     ""
+#endif
+#ifndef WIFI_EAP_IDENTITY
+#define WIFI_EAP_IDENTITY ""      // vazio = igual ao usuário
+#endif
+#ifndef WIFI_EAP_METHOD
+#define WIFI_EAP_METHOD   "PEAP"  // PEAP ou TTLS
+#endif
 #ifndef AP_SSID
 #define AP_SSID       "Torrador"
 #endif
@@ -43,6 +54,15 @@
 #define PIN_HEATER    26   // entrada do SSR da resistência (use pull-down de 10k no hardware!)
 #endif
 
+// ================= Modo só registro =================
+// 1 = só lê os termopares e registra/plota a torra. A fan e a resistência ficam SEMPRE desligadas
+//     (pinos em LOW, zero-cross ignorado) e a página esconde esses controles.
+//     Use enquanto o SSR e o módulo da fan não estiverem instalados (a pipoqueira é ligada por fora).
+// 0 = firmware completo, com controle da fan e da resistência.
+#ifndef LOGGER_ONLY
+#define LOGGER_ONLY   1
+#endif
+
 // ================= Rede elétrica / fan (ângulo de fase) =================
 #define HALF_CYCLE_US      8333   // 60 Hz -> semiciclo de 8,33 ms
 #define ZC_DEBOUNCE_US     4000   // ignora pulsos de zero-cross mais próximos que isso
@@ -71,7 +91,12 @@
 #define FAN_SPINUP_MS          2000    // fan precisa estar ligada há esse tempo antes de aquecer
 #define BT_MAX_C               250.0f  // sobretemperatura no grão -> desliga e trava
 #define ET_MAX_C               290.0f  // sobretemperatura no ar   -> desliga e trava
-#define USE_ET                 0       // 0 = só o termopar do grão (BT); 1 = BT + ET
+#define USE_ET                 0
+// Chip do termopar: 6675 = MAX6675 (módulo atual) ou 31855 = MAX31855. A pinagem é a mesma.
+// Com o chip errado a leitura sai errada (MAX6675 lido como MAX31855 dá o dobro da temperatura).
+#ifndef TC_CHIP
+#define TC_CHIP                6675
+#endif       // 0 = só o termopar do grão (BT); 1 = BT + ET
 #define REQUIRE_SENSOR_FOR_HEAT 1      // 1 = exige pelo menos um termopar válido para aquecer
 #define TC_FAULT_COUNT         3       // leituras ruins seguidas antes de declarar o termopar com falha
 #define CLIENT_TIMEOUT_MS      10000   // página sem comunicação -> resistência desarma

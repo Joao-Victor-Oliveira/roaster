@@ -23,6 +23,7 @@ struct Thermo {
   float c = NAN;        // última leitura boa
   uint8_t fault = 0;    // bits: 1=aberto, 2=curto GND, 4=curto VCC, 0x80=sem comunicação
   uint8_t badCount = 0;
+  uint32_t raw = 0;     // última palavra lida do MAX31855 (diagnóstico)
   bool valid() const { return badCount < TC_FAULT_COUNT && !isnan(c); }
 };
 Thermo bt{"BT", PIN_TC_CS_BT};
@@ -105,6 +106,7 @@ static bool zcOk() {
 }
 
 static void setFan(uint8_t pct) {
+  if (LOGGER_ONLY) pct = 0;   // modo só registro: a fan nunca é acionada
   fanOut = pct;
   if (pct == 0) {
     fanDelayUs = 0;
@@ -127,6 +129,7 @@ static bool fanSafeForHeat() {
 
 static void setHeater(bool on) {
   if (on && !fanSafeForHeat()) on = false;   // trava redundante: NUNCA aquece sem fan
+  if (LOGGER_ONLY) on = false;               // modo só registro: a resistência nunca é acionada
   digitalWrite(PIN_HEATER, on ? HIGH : LOW);
   heaterPin = on;
   if (on) {
@@ -136,17 +139,30 @@ static void setHeater(bool on) {
 }
 
 // =================================================================
-// MAX31855
+// MAX6675 / MAX31855 (TC_CHIP em config.h)
 // =================================================================
 static void readThermo(Thermo &t) {
   SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
   digitalWrite(t.cs, LOW);
   delayMicroseconds(1);
-  uint32_t v = SPI.transfer32(0);
+  uint32_t v = TC_CHIP == 6675 ? SPI.transfer16(0) : SPI.transfer32(0);
   digitalWrite(t.cs, HIGH);
   SPI.endTransaction();
+  t.raw = v;
 
-  if (v == 0 || v == 0xFFFFFFFF) {
+  if (TC_CHIP == 6675) {
+    // MAX6675: D15 = 0, D14..D3 = temperatura (0,25 °C/LSB, 0 a 1023 °C), D2 = termopar aberto, D1 = 0
+    if (v == 0xFFFF || (v & 0x8002)) {
+      t.fault = 0x80;
+    } else if (v & 0x04) {
+      t.fault = 0x01;
+    } else {
+      t.fault = 0;
+      t.c = (v >> 3) * 0.25f;
+      t.badCount = 0;
+      return;
+    }
+  } else if (v == 0 || v == 0xFFFFFFFF) {
     t.fault = 0x80;
   } else if (v & 0x10000) {
     t.fault = v & 0x07;
@@ -408,29 +424,8 @@ static float pidStep(float dtS) {
 
 static uint32_t roastSeconds() { return roasting ? (millis() - roastStartMs) / 1000 : 0; }
 
-static void controlLoop() {
-  uint32_t now = millis();
-
-  // Leitura dos termopares a cada 250 ms (conversão do MAX31855 ~100 ms)
-  static uint32_t lastRead = 0;
-  if (now - lastRead >= 250) {
-    lastRead = now;
-    readThermo(bt);
-    if (USE_ET) readThermo(et);
-    checkOverTemp();
-  }
-
-  // Frequência do zero-cross (deve dar ~120 Hz em 60 Hz)
-  static uint32_t lastHz = 0, lastZc = 0;
-  if (now - lastHz >= 1000) {
-    uint32_t c = zcCount;
-    zcHz = (c - lastZc) * 1000.0f / (now - lastHz);
-    lastZc = c;
-    lastHz = now;
-  }
-
-  if (roasting && roastSeconds() >= ROAST_MAX_S) stopRoast("tempo máximo atingido");
-
+// Alvo, fan, travas e resistência (não usado no modo só registro)
+static void controlOutputs(uint32_t now) {
   // Alvo de temperatura (e fan, no modo perfil)
   spNow = NAN;
   if (cmd.mode == MODE_AUTO) {
@@ -477,6 +472,42 @@ static void controlLoop() {
   // PWM lento do SSR
   uint32_t pos = now % HEATER_WINDOW_MS;
   setHeater(heatOutPct > 0 && pos < heatOutPct * HEATER_WINDOW_MS / 100.0f);
+}
+
+static void controlLoop() {
+  uint32_t now = millis();
+
+  // Leitura dos termopares a cada 250 ms (conversão do MAX31855 ~100 ms)
+  static uint32_t lastRead = 0;
+  if (now - lastRead >= (TC_CHIP == 6675 ? 300 : 250)) {
+    lastRead = now;
+    readThermo(bt);
+    if (USE_ET) readThermo(et);
+    checkOverTemp();
+  }
+
+  // Frequência do zero-cross (deve dar ~120 Hz em 60 Hz)
+  static uint32_t lastHz = 0, lastZc = 0;
+  if (now - lastHz >= 1000) {
+    uint32_t c = zcCount;
+    zcHz = (c - lastZc) * 1000.0f / (now - lastHz);
+    lastZc = c;
+    lastHz = now;
+  }
+
+  if (roasting && roastSeconds() >= ROAST_MAX_S) stopRoast("tempo máximo atingido");
+
+  if (LOGGER_ONLY) {
+    // Só registro: nada de travas nem saídas, só garante que tudo fica desligado
+    cmd.heatOn = false;
+    spNow = NAN;
+    blockMsg = nullptr;
+    heatOutPct = 0;
+    if (fanOut) setFan(0);
+    setHeater(false);
+  } else {
+    controlOutputs(now);
+  }
 
   if (roasting && now - roastLastLogMs >= 1000) {
     roastLastLogMs += 1000;
@@ -529,6 +560,7 @@ static void handleState() {
   s += ",\"prof_id\":" + jsonStr(prof.n ? prof.id : String());
   s += ",\"prof_name\":" + jsonStr(prof.n ? prof.name : String());
   s += ",\"prof_done\":" + String(profileDone ? "true" : "false");
+  s += ",\"logger\":" + String(LOGGER_ONLY ? "true" : "false");
   s += ",\"uptime\":" + String(millis() / 1000);
   s += "}";
   server.send(200, "application/json", s);
@@ -536,6 +568,10 @@ static void handleState() {
 
 static void handleCmd() {
   lastClientMs = millis();
+  if (LOGGER_ONLY && (server.hasArg("heat") || server.hasArg("fan") || server.hasArg("mode") || server.hasArg("power"))) {
+    server.send(409, "text/plain", "Modo só registro (LOGGER_ONLY): fan e resistência desativadas no firmware");
+    return;
+  }
   bool profileRunning = cmd.mode == MODE_PROFILE && roasting;
   if (server.hasArg("fan") && !profileRunning) cmd.fanReq = constrain(server.arg("fan").toInt(), 0, 100);
   if (server.hasArg("power")) cmd.powerReq = constrain(server.arg("power").toInt(), 0, 100);
@@ -715,8 +751,21 @@ static void setupWifi() {
   WiFi.setHostname(HOSTNAME);
   if (strlen(WIFI_SSID)) {
     WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
-    Serial.printf("Conectando em %s", WIFI_SSID);
+    if (strlen(WIFI_EAP_USER)) {
+#if CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT
+      // WPA2-Enterprise (PEAP/TTLS + MSCHAPv2). Sem certificado da CA: o servidor não é verificado.
+      wpa2_auth_method_t method = strcasecmp(WIFI_EAP_METHOD, "TTLS") == 0 ? WPA2_AUTH_TTLS : WPA2_AUTH_PEAP;
+      const char *identity = strlen(WIFI_EAP_IDENTITY) ? WIFI_EAP_IDENTITY : WIFI_EAP_USER;
+      WiFi.begin(WIFI_SSID, method, identity, WIFI_EAP_USER, WIFI_PASS);
+      Serial.printf("Conectando em %s (enterprise %s, usuário %s)", WIFI_SSID,
+                    method == WPA2_AUTH_TTLS ? "TTLS" : "PEAP", WIFI_EAP_USER);
+#else
+      Serial.println("[ERRO] este core do ESP32 não suporta WPA2-Enterprise");
+#endif
+    } else {
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+      Serial.printf("Conectando em %s", WIFI_SSID);
+    }
     uint32_t t0 = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) {
       delay(250);
@@ -764,6 +813,7 @@ void setup() {
   Serial.begin(115200);
   delay(200);
   Serial.println("\n=== Torrador v0.2 ===");
+  if (LOGGER_ONLY) Serial.println("MODO SÓ REGISTRO (LOGGER_ONLY): fan e resistência desativadas");
 
   pinMode(PIN_TC_CS_BT, OUTPUT);
   digitalWrite(PIN_TC_CS_BT, HIGH);
@@ -781,7 +831,7 @@ void setup() {
   esp_timer_create(&offArgs, &gateOffTimer);
 
   pinMode(PIN_ZC, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(PIN_ZC), onZeroCross, RISING);
+  if (!LOGGER_ONLY) attachInterrupt(digitalPinToInterrupt(PIN_ZC), onZeroCross, RISING);
 
   setupStorage();
   setupWifi();
@@ -825,8 +875,10 @@ void loop() {
     lastLog = millis();
     if (USE_ET) Serial.printf("BT %6.1f  ET %6.1f  ", bt.c, et.c);
     else Serial.printf("BT %6.1f  ", bt.c);
-    Serial.printf("fan %3u%%  ZC %5.1f Hz  heat %5.1f%%  %s%s\n",
-                  fanOut, zcHz, heatOutPct, roasting ? "[torra] " : "", blockMsg ? blockMsg : "");
+    if (!bt.valid()) Serial.printf("(BT: %s, bruto 0x%08lX)  ", thermoFaultStr(bt), (unsigned long)bt.raw);
+    if (LOGGER_ONLY) Serial.println(roasting ? "[torra]" : "");
+    else Serial.printf("fan %3u%%  ZC %5.1f Hz  heat %5.1f%%  %s%s\n",
+                       fanOut, zcHz, heatOutPct, roasting ? "[torra] " : "", blockMsg ? blockMsg : "");
   }
   delay(1);
 }

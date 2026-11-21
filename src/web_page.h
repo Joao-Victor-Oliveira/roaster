@@ -26,15 +26,40 @@ input[type=number]{width:80px}#pname{width:100%;margin:8px 0}
 table{width:100%;border-collapse:collapse}td,th{padding:3px;text-align:left;font-weight:normal}th{color:var(--mu);font-size:13px}
 td input{width:100%!important}.legend span{margin-right:12px;font-size:13px}.legend i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:4px}
 .hide{display:none!important}
+.alert{background:#1f4d33;color:#d5f5e3;display:flex;justify-content:space-between;align-items:center;gap:8px}.alert button{background:#d5f5e3;color:#000}
+.steps{display:flex;gap:4px;flex-wrap:wrap;margin:10px 0}.steps span{flex:1;min-width:92px;text-align:center;padding:6px 4px;border-radius:8px;background:var(--bg);color:var(--mu);font-size:13px}
+.steps span.past{color:var(--tx)}.steps span.cur{background:var(--bt);color:#000;font-weight:600}
+.pgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin:8px 0}.pgrid label{display:flex;flex-direction:column;gap:3px;font-size:13px;color:var(--mu)}
+summary{cursor:pointer}
 </style></head><body><main>
 <h1>☕ Torrador <span id="conn" class="pill">…</span> <span id="logger" class="pill hide">só registro</span></h1>
 <div id="fault" class="banner fault hide"></div>
+<div id="alert" class="banner alert hide"><span id="alerttx"></span><button id="alertok">OK</button></div>
 
 <div class="temps" id="temps">
  <div class="card"><div class="lbl">BT · grão</div><div class="big" id="bt" style="color:var(--bt)">--</div><div class="lbl">RoR <b id="rornow" style="color:var(--ror)">--</b> °C/min</div><div class="err" id="bt_err"></div></div>
  <div class="card" id="et_card"><div class="lbl">ET · ar</div><div class="big" id="et" style="color:var(--et)">--</div><div class="err" id="et_err"></div></div>
  <div class="card"><div class="lbl">Torra <span id="rprof"></span></div><div class="big" id="rtime">--:--</div>
   <button id="roastbtn" class="go">Iniciar torra</button></div>
+</div>
+
+<div class="card" id="rtcard">
+ <div class="row sb"><b>Rotina de torra</b><span class="pill" id="rtph">parada</span></div>
+ <div class="steps" id="rtsteps"><span data-p="preheat">Pré-aquecimento</span><span data-p="ready">Coloque o café</span><span data-p="roast">Torra</span><span data-p="cool">Resfriamento</span><span data-p="done">Pronto</span></div>
+ <div id="rtinfo"></div>
+ <div class="row" style="margin-top:8px"><button id="rtstart" class="go">Iniciar rotina</button><button id="rtcharge">Café colocado</button><button id="rtend">Finalizar torra</button><button id="rtabort">Cancelar rotina</button></div>
+ <details style="margin-top:10px"><summary class="lbl">Parâmetros da rotina</summary>
+  <div class="pgrid">
+   <label>Pré-aquecimento (°C)<input type="number" id="rc_preheat" step="1"></label>
+   <label>RoR da torra (°C/min)<input type="number" id="rc_ror" step="0.5"></label>
+   <label>Temperatura final (°C)<input type="number" id="rc_final" step="1"></label>
+   <label>Fim do resfriamento (°C)<input type="number" id="rc_cool" step="1"></label>
+   <label>Queda que detecta o café (°C)<input type="number" id="rc_drop" step="1"></label>
+   <label class="nolog">Fan na torra (%)<input type="number" id="rc_fan" step="5"></label>
+   <label class="nolog">Fan no resfriamento (%)<input type="number" id="rc_fan_cool" step="5"></label>
+  </div>
+  <div class="row"><button id="rtsave">Salvar parâmetros</button><span class="lbl" id="rtmsg"></span></div>
+ </details>
 </div>
 
 <div class="card">
@@ -70,6 +95,7 @@ td input{width:100%!important}.legend span{margin-right:12px;font-size:13px}.leg
   <div>Perfil ativo: <b id="pactive">nenhum</b></div>
   <div class="lbl">Escolha e edite os perfis no quadro "Perfis" abaixo. Ao iniciar a torra, a resistência e a fan seguem o perfil.</div>
  </div>
+ <div id="rtmode" class="hide lbl">Resistência e fan controladas pela rotina de torra (quadro "Rotina de torra").</div>
  <div class="lbl" id="ctlinfo" style="margin-top:6px"></div>
 </div>
 
@@ -78,6 +104,9 @@ td input{width:100%!important}.legend span{margin-right:12px;font-size:13px}.leg
  <div class="row" style="margin-top:8px"><select id="plist"></select><button id="popen">Abrir</button><button id="pnew">Novo</button><button id="pfromlast">Copiar da última torra</button></div>
  <div id="editor" class="hide" style="margin-top:10px">
   <input type="text" id="pname" placeholder="Nome do perfil" maxlength="40">
+  <div class="pgrid"><label>Pré-aquecimento da rotina (°C)<input type="number" id="pe_preheat" step="1" placeholder="não muda"></label>
+   <label>RoR da rotina (°C/min)<input type="number" id="pe_ror" step="0.5" placeholder="não muda"></label></div>
+  <div class="lbl">Usados pela <b>Rotina de torra</b> ao ativar o perfil. A curva abaixo é para o modo Perfil e pode ficar vazia se o perfil for só para a rotina.</div>
   <table><thead><tr><th>Tempo (min:seg)</th><th>BT alvo (°C)</th><th>Fan (%)</th><th></th></tr></thead><tbody id="ptable"></tbody></table>
   <button id="padd" style="margin:6px 0">+ ponto</button>
   <canvas id="pchart" style="height:150px"></canvas>
@@ -125,19 +154,60 @@ $('roastbtn').onclick=()=>{if(S.roasting){if(confirm('Finalizar a torra? Ela ser
 $('tab_roast').onclick=()=>{tab='roast';draw()};$('tab_live').onclick=()=>{tab='live';draw()};
 $('show_last').onchange=$('show_prof').onchange=$('rorwin').onchange=()=>draw();
 
+// ---------- rotina de torra ----------
+const RC=['preheat','ror','final','cool','drop','fan','fan_cool'];let rcDirty=false,lastAid=null;
+for(const k of RC)$('rc_'+k).oninput=()=>rcDirty=true;
+const rcParams=()=>{const p={};for(const k of RC)p[k]=$('rc_'+k).value;return p};
+$('rtstart').onclick=()=>{unlockAudio();post('/api/routine',{do:'start',...rcParams()}).then(()=>rcDirty=false)};
+$('rtsave').onclick=async()=>{try{render(await api('/api/routine',{do:'cfg',...rcParams()}));rcDirty=false;$('rtmsg').textContent='Salvo ✓'}catch(e){$('rtmsg').textContent='Erro: '+e.message}};
+$('rtcharge').onclick=()=>post('/api/routine',{do:'charge'});
+$('rtend').onclick=()=>{if(confirm('Encerrar a torra agora e começar o resfriamento?'))post('/api/routine',{do:'end'})};
+$('rtabort').onclick=()=>{if(S.rt.ph=='done'||confirm('Cancelar a rotina? A resistência desliga (a fan continua enquanto estiver quente).'))post('/api/routine',{do:'abort'})};
+// Alarme: bipe (precisa de um clique antes para o navegador liberar o som), vibração e título piscando
+let actx=null,alarmT=null,alarmEnd=0;
+function unlockAudio(){try{actx=actx||new(window.AudioContext||window.webkitAudioContext)();actx.resume()}catch(e){}}
+document.addEventListener('click',unlockAudio);
+function beep(){if(!actx)return;const t=actx.currentTime;for(let i=0;i<3;i++){const o=actx.createOscillator(),g=actx.createGain();
+  o.frequency.value=i==2?1320:880;o.connect(g);g.connect(actx.destination);g.gain.setValueAtTime(.3,t+i*.3);g.gain.setValueAtTime(0,t+i*.3+.18);o.start(t+i*.3);o.stop(t+i*.3+.2)}
+  if(navigator.vibrate)navigator.vibrate([300,150,300]);document.title=document.title=='☕ AVISO'?'Torrador':'☕ AVISO'}
+function showAlert(msg){$('alerttx').textContent='🔔 '+msg;$('alert').classList.remove('hide');beep();clearInterval(alarmT);alarmEnd=Date.now()+60000;
+  alarmT=setInterval(()=>{if(Date.now()>alarmEnd)return stopAlarm();beep()},4000)}
+function stopAlarm(){clearInterval(alarmT);alarmT=null;document.title='Torrador'}
+$('alertok').onclick=()=>{stopAlarm();$('alert').classList.add('hide')};
+const PH={off:'parada',preheat:'pré-aquecendo',ready:'coloque o café',roast:'torrando',cool:'resfriando',done:'café pronto'};
+function renderRoutine(s){const r=s.rt,ph=r.ph,act=ph!='off'&&ph!='done',order=['preheat','ready','roast','cool','done'],ci=order.indexOf(ph);
+  if(!rcDirty&&!RC.some(k=>document.activeElement==$('rc_'+k)))for(const k of RC)$('rc_'+k).value=r[k];
+  for(const el of document.querySelectorAll('.nolog'))el.classList.toggle('hide',s.logger);
+  $('rtph').textContent=PH[ph];$('rtph').classList.toggle('hot',act);
+  for(const el of $('rtsteps').children){const i=order.indexOf(el.dataset.p);el.className=i==ci?'cur':i<ci?'past':''}
+  const bt=s.bt==null?'--':s.bt.toFixed(1),L=s.logger;let tx;
+  if(ph=='off')tx=`Pré-aquece a ${r.preheat.toFixed(0)} °C e avisa · detecta o café pela queda de ${r.drop.toFixed(0)} °C · sobe a ${r.ror.toFixed(1)} °C/min até ${r.final.toFixed(0)} °C · resfria até ${r.cool.toFixed(0)} °C e avisa.`+(L?' (Modo só registro: a rotina só acompanha e avisa; ligue e desligue a pipoqueira você mesmo.)':'');
+  else if(ph=='preheat')tx=(L?'Ligue a pipoqueira. ':'')+`Aquecendo até ${r.preheat.toFixed(0)} °C · BT ${bt} °C · ${fmtT(r.t)}`;
+  else if(ph=='ready')tx=`Pré-aquecido. Coloque o café: uma queda de ${r.drop.toFixed(0)} °C inicia a torra (ou aperte "Café colocado"). Esperando há ${fmtT(r.t)}.`;
+  else if(ph=='roast')tx=r.tp?`Rampa de ${r.ror.toFixed(1)} °C/min desde ${fmtT(r.tp_t)} · alvo agora ${r.sp==null?'--':r.sp.toFixed(1)} °C · final ${r.final.toFixed(0)} °C`:`Esperando a virada (BT parar de cair)… depois o alvo sobe a ${r.ror.toFixed(1)} °C/min até ${r.final.toFixed(0)} °C`;
+  else if(ph=='cool')tx=(L?'Desligue o aquecimento e resfrie o café. ':'Resistência desligada, fan ligada. ')+`Resfriando até ${r.cool.toFixed(0)} °C · BT ${bt} °C · ${fmtT(r.t)}`;
+  else tx='☕ Café pronto! A torra foi salva como última torra.'+(L?' Pode desligar a pipoqueira.':'');
+  $('rtinfo').textContent=tx+(r.prof?` · parâmetros do perfil "${r.prof}"`:'');
+  $('rtstart').classList.toggle('hide',act);$('rtstart').disabled=s.roasting;
+  $('rtcharge').classList.toggle('hide',ph!='preheat'&&ph!='ready');$('rtend').classList.toggle('hide',ph!='roast');
+  $('rtabort').classList.toggle('hide',!act&&ph!='done');$('rtabort').textContent=ph=='done'?'OK':'Cancelar rotina';
+  if(lastAid===null)lastAid=r.aid;else if(r.aid!==lastAid){lastAid=r.aid;if(r.alert)showAlert(r.alert)}
+  return act}
+
 function setIfIdle(id,v){if(!editing[id]||Date.now()-editing[id]>1500)$(id).value=v}
-function render(s){S=s;
+function render(s){S=s;const rtAct=renderRoutine(s);
   for(const id of['fancard','heatcard','stop','lg_heat'])$(id).classList.toggle('hide',s.logger);$('logger').classList.toggle('hide',!s.logger);
   $('bt').textContent=fmt(s.bt);$('et').textContent=fmt(s.et);$('bt_err').textContent=s.bt_err;$('et_err').textContent=s.et_err;
   $('et_card').classList.toggle('hide',!s.et_on);$('lg_et').classList.toggle('hide',!s.et_on);
   const profRun=s.mode=='profile'&&s.roasting;
-  setIfIdle('fan',s.fan_req);$('fan').disabled=profRun;$('fanprof').classList.toggle('hide',!profRun);
+  setIfIdle('fan',s.fan_req);$('fan').disabled=profRun||rtAct;$('power').disabled=rtAct;$('fanprof').classList.toggle('hide',!profRun);
   $('fanv').textContent=s.fan_req;$('fanout').textContent=s.fan;$('zc').textContent=s.zc_hz;$('fanmin').textContent=s.fan_min;
   $('cooling').classList.toggle('hide',!s.cooling);
   setIfIdle('power',s.power_req);$('powv').textContent=s.power_req;$('heatout').textContent=s.heat.toFixed(0);
   setIfIdle('sp',s.sp);
   $('heat').textContent=s.heat_on?'Ligada':'Desligada';$('heat').classList.toggle('on',s.heat_on);
-  for(const m of['manual','auto','profile'])$('m_'+m).classList.toggle('sel',s.mode==m);
+  for(const m of['manual','auto','profile']){$('m_'+m).classList.toggle('sel',s.mode==m);$('m_'+m).disabled=rtAct}
+  $('heat').disabled=rtAct&&!s.heat_on;$('rtmode').classList.toggle('hide',s.mode!='routine');
   $('manual').classList.toggle('hide',s.mode!='manual');$('auto').classList.toggle('hide',s.mode!='auto');$('profmode').classList.toggle('hide',s.mode!='profile');
   $('pactive').textContent=s.prof_name||'nenhum';
   $('ctlinfo').textContent=s.mode=='manual'?'':(s.sp_now!=null?'Alvo agora: '+s.sp_now.toFixed(1)+' °C · ':'')+'saída PID '+s.heat.toFixed(0)+'%'+(s.prof_done?' · perfil terminou':'');
@@ -146,7 +216,8 @@ function render(s){S=s;
   $('fault').textContent='⚠ '+s.fault;$('fault').classList.toggle('hide',!s.fault);$('reset').classList.toggle('hide',!s.fault);
   $('rtime').textContent=s.roasting?fmtT(s.roast_t):(cur.rows.length?fmtT(cur.rows[cur.rows.length-1][0]):'--:--');
   $('rprof').textContent=s.roasting&&s.mode=='profile'?'· '+s.prof_name:'';
-  $('roastbtn').textContent=s.roasting?'Finalizar torra':'Iniciar torra';$('roastbtn').className=s.roasting?'on':'go';
+  $('roastbtn').textContent=s.roasting?'Finalizar torra':'Iniciar torra';$('roastbtn').className=(s.roasting?'on':'go')+(rtAct?' hide':'');
+  $('rprof').textContent=s.mode=='routine'&&s.roasting?'· rotina':$('rprof').textContent;
 }
 
 // ---------- sincronização dos dados ----------
@@ -230,7 +301,7 @@ async function loadList(sel){
     if(!l.items.length)ps.innerHTML='<option value="">(nenhum perfil salvo)</option>';
     for(const it of l.items){const o=document.createElement('option');o.value=it.id;o.textContent=it.name+(it.id==l.active?' ★':'');ps.appendChild(o)}
     if(sel)ps.value=sel;else if(l.active)ps.value=l.active}catch(e){}}
-function openEditor(id,name,rows){ed={id,rows};$('pname').value=name;$('editor').classList.remove('hide');$('pmsg').textContent='';renderEd()}
+function openEditor(id,name,rows,meta){meta=meta||{};ed={id,rows};$('pname').value=name;$('pe_preheat').value=meta.preheat||'';$('pe_ror').value=meta.ror||'';$('editor').classList.remove('hide');$('pmsg').textContent='';renderEd()}
 function renderEd(){const tb=$('ptable');tb.innerHTML='';
   ed.rows.forEach((r,i)=>{const tr=document.createElement('tr');
     tr.innerHTML=`<td><input type="text" value="${fmtT(r[0])}"></td><td><input type="number" value="${r[1]}" step="1"></td><td><input type="number" value="${r[2]}" min="${S.fan_min||0}" max="100" step="5"></td><td><button>✕</button></td>`;
@@ -240,23 +311,26 @@ function renderEd(){const tb=$('ptable');tb.innerHTML='';
   drawEd()}
 function drawEd(){const pts=ed.rows.map(r=>[r[0],r[1]]).filter(p=>!isNaN(p[0]));
   drawChart($('pchart'),[{pts,color:css('--sp')}].concat(last?[{pts:last.rows.map(r=>[r[0],r[1]]),color:css('--bt'),alpha:.35}]:[]))}
-function edData(){return ed.rows.map(r=>r.join(',')).join('\n')}
+function edData(){const h=[];for(const k of['preheat','ror']){const v=$('pe_'+k).value.trim();if(v)h.push('#'+k+'='+v)}
+  return h.concat(ed.rows.map(r=>r.join(','))).join('\n')}
 async function saveEd(){
   const r=await api('/api/profile/save',{name:$('pname').value,data:edData()});
   ed.id=r.id;$('pmsg').textContent='Salvo ✓';await loadList(r.id);active.id=null;return r.id}
-$('pnew').onclick=()=>openEditor('','',[[0,100,80],[240,150,70],[480,180,60],[660,200,60],[720,205,60]]);
+$('pnew').onclick=()=>openEditor('','',[[0,100,80],[240,150,70],[480,180,60],[660,200,60],[720,205,60]],S.rt?{preheat:S.rt.preheat,ror:S.rt.ror}:{});
 $('popen').onclick=async()=>{const id=$('plist').value;if(!id)return;
-  try{const p=parseCsv(await api('/api/profile?id='+id,null,'GET'));openEditor(id,p.meta.name||id,p.rows)}catch(e){alert(e.message)}};
+  try{const p=parseCsv(await api('/api/profile?id='+id,null,'GET'));openEditor(id,p.meta.name||id,p.rows,p.meta)}catch(e){alert(e.message)}};
 $('pfromlast').onclick=()=>{if(!last||!last.rows.length)return alert('Nenhuma torra salva ainda');
   const rows=[],min=S.fan_min||0,end=last.rows[last.rows.length-1][0];
   for(const r of last.rows)if(r[1]!=null&&(r[0]%60==0||r[0]==end)&&(!rows.length||rows[rows.length-1][0]<r[0]))rows.push([r[0],Math.round(r[1]),Math.max(min,r[5]||min)]);
   openEditor('','Cópia da última torra',rows.slice(0,24))};
 $('padd').onclick=()=>{const l=ed.rows[ed.rows.length-1]||[0,100,80];ed.rows.push([l[0]+60,l[1]+5,l[2]]);renderEd()};
 $('psave').onclick=async()=>{try{await saveEd()}catch(e){$('pmsg').textContent='Erro: '+e.message}};
-$('puse').onclick=async()=>{try{const id=await saveEd();await post('/api/profile/use',{id});
-  if(S.logger)return $('pmsg').textContent='Salvo e ativado ✓ — no modo só registro o perfil aparece no gráfico como referência.';
-  await post('/api/cmd',{mode:'profile'});
-  $('pmsg').textContent='Salvo e ativado ✓ — modo Perfil selecionado, é só iniciar a torra.'}catch(e){$('pmsg').textContent='Erro: '+e.message}};
+$('puse').onclick=async()=>{try{const id=await saveEd();await post('/api/profile/use',{id});rcDirty=false;
+  const rtp=$('pe_preheat').value.trim()||$('pe_ror').value.trim(),msg=[];
+  if(rtp)msg.push('pré-aquecimento / RoR aplicados na Rotina de torra');
+  if(ed.rows.length>=2){if(S.logger)msg.push('a curva aparece no gráfico como referência');
+    else if(!(S.rt&&S.rt.ph!='off'&&S.rt.ph!='done')){await post('/api/cmd',{mode:'profile'});msg.push('modo Perfil selecionado')}}
+  $('pmsg').textContent='Salvo e ativado ✓'+(msg.length?' — '+msg.join('; ')+'.':'')}catch(e){$('pmsg').textContent='Erro: '+e.message}};
 $('pdel').onclick=async()=>{if(!ed.id)return $('editor').classList.add('hide');
   if(!confirm('Excluir o perfil "'+$('pname').value+'"?'))return;
   try{await api('/api/profile/delete',{id:ed.id});$('editor').classList.add('hide');active.id=null;loadList()}catch(e){alert(e.message)}};

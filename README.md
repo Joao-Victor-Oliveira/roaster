@@ -241,6 +241,7 @@ Digite sempre com **`http://`**: o ESP32 não tem https.
 |---|---|
 | **BT / ET** | Temperaturas atuais. Mostra o erro do termopar quando houver (aberto, curto, sem comunicação). |
 | **Torra** | Cronômetro e botão **Iniciar / Finalizar torra**. Funciona em qualquer modo. |
+| **Rotina de torra** | Torra automática do pré-aquecimento até o café pronto (veja abaixo). |
 | **RoR** | *Rate of rise* do BT em °C/min, embaixo da temperatura e no gráfico (curva verde, eixo direito). A janela do cálculo (1, 15 ou 30 s) é escolhida acima do gráfico: 1 s é a diferença entre as duas últimas leituras, bem ruidosa. |
 | **Gráfico** | Aba **Torra**: torra atual (BT, alvo, potência da resistência) com a última torra e o perfil por cima. Aba **Ao vivo**: últimos 10 min. |
 | **Fan** | Velocidade da fan e frequência do zero-cross (deve marcar cerca de 120 Hz). |
@@ -262,6 +263,35 @@ Com `LOGGER_ONLY = 1` (padrão atual em `config.h`):
 - um perfil ativo aparece no gráfico como curva de referência.
 
 Quando instalar a fan e a resistência, mude para `LOGGER_ONLY = 0` e grave de novo.
+
+### Rotina de torra
+
+O quadro **Rotina de torra** faz a torra inteira sozinho, em fases:
+
+| Fase | O que acontece | Passa para a próxima quando |
+|---|---|---|
+| **Pré-aquecimento** | Fan na velocidade da torra; o PID leva o BT até a temperatura de pré-aquecimento. | BT chega a 2 °C do alvo → **aviso "pode colocar o café"**. |
+| **Coloque o café** | Segura a temperatura de pré-aquecimento e espera. | O BT cai de repente (queda configurável, padrão 10 °C em até 15 s) = café colocado. Também dá para apertar **Café colocado**. |
+| **Torra** | O cronômetro começa na carga. Até a *virada* (BT parar de cair) o alvo continua no pré-aquecimento, com potência alta. Depois, o alvo sobe a uma RoR constante (padrão 10 °C/min) a partir do BT da virada. | BT chega na temperatura final → **aviso**. **Finalizar torra** encerra antes. |
+| **Resfriamento** | Resistência desligada, fan no máximo do resfriamento. O registro continua. | BT cai até o fim do resfriamento (padrão 45 °C). |
+| **Pronto** | Fan desligada e torra salva como última torra → **aviso "café pronto"**. | **OK** volta ao início. |
+
+- Os avisos aparecem numa faixa verde no topo da página, com bipe a cada 4 s por até 1 min (ou até
+  apertar **OK**) e vibração no celular. O navegador só libera o som depois de um clique na página:
+  o clique em **Iniciar rotina** já serve.
+- Os parâmetros ficam em **Parâmetros da rotina** e são gravados na flash (`/routine.txt`). Os padrões
+  estão em `config.h` (`RT_*`). Dá para mudar durante a torra; vale na hora.
+- Durante a rotina, fan, potência, modo e o botão Iniciar/Finalizar torra ficam bloqueados.
+  **PARAR AQUECIMENTO** e **Cancelar rotina** continuam funcionando.
+- Pré-aquecimento e RoR também podem vir de um perfil (veja [Perfis de torra](#perfis-de-torra)).
+- Durante a rotina, a página pode ficar até **5 min** sem comunicação (celular com a tela apagada) antes de
+  desarmar (`RT_CLIENT_TIMEOUT_MS`); fora da rotina continuam 10 s.
+- Se uma trava desarmar a resistência (fan, zero-cross, termopar, sobretemperatura, página sem comunicação),
+  a rotina **não religa sozinha**: durante a torra vai direto para o resfriamento; antes dela, é cancelada.
+- Se o RoR não for alcançado (resistência fraca), o alvo para de subir quando fica 10 °C à frente do BT
+  (`RT_RAMP_LEAD_C`), para não disparar.
+- Com `LOGGER_ONLY = 1` a rotina só acompanha: detecta as fases pela temperatura e avisa,
+  mas você liga e desliga a pipoqueira. A rampa de RoR aparece no gráfico como alvo, para comparar.
 
 ### Modos da resistência
 
@@ -293,17 +323,24 @@ t,bt,et,sp,heat,fan
 
 ## Perfis de torra
 
-Um perfil é uma lista de pontos **tempo → BT alvo + fan**. Entre os pontos, o alvo e a fan variam em linha reta.
+Um perfil tem duas partes, as duas opcionais (mas pelo menos uma precisa existir):
+
+- **Parâmetros da rotina**: temperatura de pré-aquecimento e RoR. Ao ativar o perfil
+  (**Salvar e usar na torra**), eles são copiados para a **Rotina de torra**, que passa a mostrar
+  "parâmetros do perfil …". Campo vazio = o perfil não mexe naquele valor.
+- **Curva** para o modo Perfil: uma lista de pontos **tempo → BT alvo + fan**. Entre os pontos, o alvo e a fan variam em linha reta.
 
 1. Em **Perfis**, clique em **Novo** (vem um modelo pronto), em **Abrir** (para editar um salvo) ou em
    **Copiar da última torra** (cria um perfil a partir da última torra, com um ponto por minuto).
 2. Ajuste nome e pontos. O tempo é em `min:seg` (ex.: `4:30`). O gráfico mostra a prévia.
-3. **Salvar**, ou **Salvar e usar na torra**: já ativa o perfil e muda para o modo Perfil.
-4. Clique em **Iniciar torra**.
+3. **Salvar**, ou **Salvar e usar na torra**: já ativa o perfil, aplica pré-aquecimento / RoR na
+   rotina e, se o perfil tiver curva, muda para o modo Perfil.
+4. Clique em **Iniciar rotina** (rotina de torra) ou em **Iniciar torra** (modo Perfil).
 
 Regras (validadas pelo ESP32 ao salvar):
 
-- 2 a 24 pontos, com tempos crescentes, até 60 min;
+- curva com 0 ou 2 a 24 pontos, com tempos crescentes, até 60 min (sem curva, o perfil precisa de pré-aquecimento ou RoR);
+- pré-aquecimento entre 50 e 240 °C; RoR entre 1 e 30 °C/min;
 - BT alvo entre 0 e 240 °C;
 - fan **≥ 40 %** (o mínimo para aquecer), para que o perfil nunca desarme a resistência por falta de fan;
 - até 30 perfis salvos.
@@ -312,6 +349,8 @@ Os perfis ficam na flash do ESP32 (`/p/<id>.csv`), um ponto por linha (`segundos
 
 ```
 #name=Etiópia Clara
+#preheat=160.0
+#ror=9.5
 0,100.0,80
 240,150.0,70
 600,200.0,60
@@ -333,8 +372,10 @@ Todos os ajustes ficam em `src/config.h`. Os mais usados:
 | `BT_MAX_C` / `ET_MAX_C` | `250` / `290` | Limites de sobretemperatura. |
 | `REQUIRE_SENSOR_FOR_HEAT` | `1` | `0` permite aquecer sem termopar (**só para teste, com lâmpada**). |
 | `CLIENT_TIMEOUT_MS` | `10000` | Tempo sem comunicação com a página até desarmar. |
+| `RT_CLIENT_TIMEOUT_MS` | `300000` | O mesmo, durante a rotina de torra (5 min). |
 | `COOLDOWN_TEMP_C` / `COOLDOWN_FAN_PCT` / `COOLDOWN_MIN_MS` | `60` / `60` / `30000` | Resfriamento obrigatório. |
 | `PID_KP` / `PID_KI` / `PID_KD` | `5` / `0.05` / `0` | Ganhos do PID (**ainda não ajustados**). |
+| `RT_*` | — | Padrões e tempos da rotina de torra (pré-aquecimento, RoR, temperatura final, detecção da carga e da virada, limites de espera). |
 | `HEATER_WINDOW_MS` | `1000` | Janela do PWM lento do SSR. |
 | `ZC_DEBOUNCE_US` | `4000` | Filtro do zero-cross. Ajuste se o ZC marcar muito diferente de 120 Hz. |
 | `GATE_PULSE_US` | `200` | Largura do pulso no TRIAC. Aumente se a fan oscilar. |
@@ -354,6 +395,7 @@ A página usa esta API, que também serve para scripts ou outros clientes. Os `P
 | POST | `/api/reset` | — | Limpa a falha de sobretemperatura. |
 | POST | `/api/roast/start` | — | Inicia a torra. |
 | POST | `/api/roast/stop` | — | Finaliza e salva a torra. |
+| POST | `/api/routine` | `do` (`start`/`cfg`/`charge`/`end`/`abort`); em `start`/`cfg`: `preheat`, `ror`, `final`, `cool`, `drop`, `fan`, `fan_cool` | Rotina de torra: iniciar, salvar parâmetros, marcar a carga, encerrar a torra (vai para o resfriamento), cancelar / OK. |
 | GET | `/api/roast` | `from` | Registro da torra atual (CSV) a partir do ponto `from`. |
 | GET | `/api/last` | `dl` | Última torra salva (CSV). `dl=1` baixa como arquivo. |
 | GET | `/api/profiles` | — | Lista de perfis (JSON). |

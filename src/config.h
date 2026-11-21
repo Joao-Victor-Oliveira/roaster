@@ -86,6 +86,28 @@
 #define PROFILE_MAX_PTS        24      // pontos por perfil
 #define PROFILE_MAX_FILES      30      // perfis salvos na flash
 
+// ================= Rotina de torra =================
+// Pré-aquecimento -> aviso -> carga (queda do BT) -> rampa de RoR -> temperatura final ->
+// resfriamento (só fan) -> aviso de café pronto. Os 7 primeiros são só os padrões:
+// a página altera e grava em /routine.txt.
+#define RT_PREHEAT_C        160.0f  // temperatura do pré-aquecimento (BT)
+#define RT_ROR_C_MIN        10.0f   // RoR alvo da torra (°C/min)
+#define RT_FINAL_C          210.0f  // BT que encerra a torra e começa o resfriamento
+#define RT_COOL_END_C       45.0f   // BT em que o resfriamento termina (café pronto)
+#define RT_CHARGE_DROP_C    10.0f   // queda do BT que indica que o café foi colocado
+#define RT_FAN_PCT          80      // fan no pré-aquecimento e na torra
+#define RT_FAN_COOL_PCT     100     // fan no resfriamento
+#define RT_READY_BAND_C     2.0f    // pré-aquecido quando BT >= alvo - isso
+#define RT_CHARGE_WINDOW_S  15      // a queda da carga precisa acontecer dentro dessa janela
+#define RT_TP_RISE_C        1.5f    // virada: BT subiu isso acima do mínimo depois da carga
+#define RT_TP_MIN_S         10      // virada só vale depois desse tempo de torra
+#define RT_TP_TIMEOUT_S     180     // sem virada até aqui -> a rampa começa mesmo assim
+#define RT_RAMP_LEAD_C      10.0f   // alvo da rampa para de subir se ficar isso à frente do BT
+#define RT_PREHEAT_MAX_S    900     // pré-aquecimento que não chega no alvo -> cancela
+#define RT_READY_MAX_S      900     // pré-aquecido esperando o café por mais que isso -> cancela
+#define RT_CLIENT_TIMEOUT_MS 300000 // durante a rotina: página pode ficar 5 min sem comunicação
+                                    // (celular com a tela apagada) antes de desarmar
+
 // ================= Travas de segurança =================
 #define FAN_MIN_PCT_FOR_HEAT   40      // fan abaixo disso -> resistência NUNCA liga
 #define FAN_SPINUP_MS          2000    // fan precisa estar ligada há esse tempo antes de aquecer

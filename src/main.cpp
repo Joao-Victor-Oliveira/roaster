@@ -37,7 +37,7 @@ static volatile uint32_t fanDelayUs = 0;   // 0 = fan desligada
 static float zcHz = 0;
 
 // ---------------- Estado / comandos ----------------
-enum Mode { MODE_MANUAL, MODE_AUTO, MODE_PROFILE };
+enum Mode { MODE_MANUAL, MODE_AUTO, MODE_PROFILE, MODE_ROUTINE };
 struct {
   uint8_t fanReq = 0;      // fan pedida pelo usuário (%) - no modo perfil, vem do perfil
   bool heatOn = false;     // resistência armada
@@ -63,9 +63,31 @@ float pidInteg = 0, pidLastInput = NAN;
 struct ProfPt { uint16_t t; float bt; uint8_t fan; };
 struct Profile {
   String id, name;
+  float preheat = NAN, ror = NAN;   // parâmetros da rotina de torra (NAN = o perfil não define)
   ProfPt pts[PROFILE_MAX_PTS];
   uint8_t n = 0;
 } prof;
+
+// ---------------- Rotina de torra ----------------
+enum Phase { PH_OFF, PH_PREHEAT, PH_READY, PH_ROAST, PH_COOL, PH_DONE };
+struct RoutineCfg {
+  float preheat = RT_PREHEAT_C, ror = RT_ROR_C_MIN, final_ = RT_FINAL_C, coolEnd = RT_COOL_END_C, drop = RT_CHARGE_DROP_C;
+  uint8_t fan = RT_FAN_PCT, fanCool = RT_FAN_COOL_PCT;
+} rcfg;
+struct {
+  Phase ph = PH_OFF;
+  uint32_t phaseMs = 0;
+  uint32_t lastMs = 0;
+  float sp = NAN;                          // alvo de BT da rotina (NAN = sem alvo)
+  float hist[RT_CHARGE_WINDOW_S];          // BT do último RT_CHARGE_WINDOW_S s (1 por segundo)
+  uint8_t histN = 0, histI = 0;
+  uint32_t histMs = 0;
+  bool tp = false;                         // virada (turning point) já detectada
+  float minBt = NAN;                       // menor BT depois da carga
+  uint32_t tpS = 0;
+  String alert;                            // último aviso
+  uint32_t alertId = 0;                    // muda a cada aviso (a página toca o alarme)
+} rt;
 
 // ---------------- Registro da torra ----------------
 #define NO_VAL INT16_MIN
@@ -233,6 +255,7 @@ static String slugify(const String &n) {
 
 static bool parseProfile(const String &txt, Profile &p, String &err) {
   p.n = 0;
+  p.preheat = p.ror = NAN;
   int start = 0;
   while (start < (int)txt.length()) {
     int end = txt.indexOf('\n', start);
@@ -242,6 +265,20 @@ static bool parseProfile(const String &txt, Profile &p, String &err) {
     start = end + 1;
     if (!line.length()) continue;
     if (line.startsWith("#name=")) { p.name = cleanName(line.substring(6)); continue; }
+    if (line.startsWith("#preheat=")) {
+      String v = line.substring(9);
+      v.trim();
+      p.preheat = v.length() ? v.toFloat() : NAN;
+      if (!isnan(p.preheat) && !(p.preheat >= 50 && p.preheat <= BT_MAX_C - 10)) { err = "Pré-aquecimento entre 50 e " + String(BT_MAX_C - 10, 0) + " °C"; return false; }
+      continue;
+    }
+    if (line.startsWith("#ror=")) {
+      String v = line.substring(5);
+      v.trim();
+      p.ror = v.length() ? v.toFloat() : NAN;
+      if (!isnan(p.ror) && !(p.ror >= 1 && p.ror <= 30)) { err = "RoR entre 1 e 30 °C/min"; return false; }
+      continue;
+    }
     if (line[0] == '#') continue;
 
     int t, fan;
@@ -254,12 +291,18 @@ static bool parseProfile(const String &txt, Profile &p, String &err) {
     if (fan < FAN_MIN_PCT_FOR_HEAT || fan > 100) { err = "Fan precisa estar entre " + String(FAN_MIN_PCT_FOR_HEAT) + " e 100 %"; return false; }
     p.pts[p.n++] = {(uint16_t)t, temp, (uint8_t)fan};
   }
-  if (p.n < 2) { err = "O perfil precisa de pelo menos 2 pontos"; return false; }
+  // A curva (modo Perfil) é opcional se o perfil tiver os parâmetros da rotina
+  if (p.n == 1 || (p.n == 0 && isnan(p.preheat) && isnan(p.ror))) {
+    err = "O perfil precisa de pelo menos 2 pontos, ou de pré-aquecimento / RoR para a rotina";
+    return false;
+  }
   return true;
 }
 
 static String profileToText(const Profile &p) {
   String s = "#name=" + p.name + "\n";
+  if (!isnan(p.preheat)) s += "#preheat=" + String(p.preheat, 1) + "\n";
+  if (!isnan(p.ror)) s += "#ror=" + String(p.ror, 1) + "\n";
   for (uint8_t i = 0; i < p.n; i++)
     s += String(p.pts[i].t) + "," + String(p.pts[i].bt, 1) + "," + String(p.pts[i].fan) + "\n";
   return s;
@@ -352,6 +395,8 @@ static void startRoast() {
   Serial.printf("[TORRA] início #%u %s\n", (unsigned)roastId, roastProfile.c_str());
 }
 
+static uint32_t roastSeconds() { return roasting ? (millis() - roastStartMs) / 1000 : 0; }
+
 static void stopRoast(const char *why) {
   if (!roasting) return;
   roasting = false;
@@ -361,6 +406,243 @@ static void stopRoast(const char *why) {
   logSample();
   Serial.printf("[TORRA] fim: %s (%u pontos)\n", why, roastN);
   if (roastN >= ROAST_MIN_SAVE_PTS) saveLastRoast();
+}
+
+// =================================================================
+// Rotina de torra
+// PREHEAT: segura o BT no pré-aquecimento até chegar -> READY (avisa)
+// READY:   segura o pré-aquecimento; queda rápida do BT = carga -> ROAST (t = 0 da torra)
+// ROAST:   até a virada mantém o alvo do pré-aquecimento (potência alta); depois o alvo
+//          sobe a rcfg.ror °C/min a partir do BT da virada. BT >= final -> COOL (avisa)
+// COOL:    resistência desligada, fan de resfriamento até rcfg.coolEnd -> DONE (avisa)
+// Com LOGGER_ONLY as fases e avisos funcionam igual, mas nada é acionado (só guia).
+// =================================================================
+static const char *phaseName(Phase p) {
+  static const char *n[] = {"off", "preheat", "ready", "roast", "cool", "done"};
+  return n[p];
+}
+static bool routineHeating() { return rt.ph == PH_PREHEAT || rt.ph == PH_READY || rt.ph == PH_ROAST; }
+static bool routineActive() { return rt.ph != PH_OFF && rt.ph != PH_DONE; }
+
+// Nome do perfil ativo se os parâmetros da rotina são os dele (senão vazio)
+static String routineProfileName() {
+  if (!prof.id.length() || (isnan(prof.preheat) && isnan(prof.ror))) return String();
+  if (!isnan(prof.preheat) && prof.preheat != rcfg.preheat) return String();
+  if (!isnan(prof.ror) && prof.ror != rcfg.ror) return String();
+  return prof.name;
+}
+
+static void rtAlert(const String &msg) {
+  rt.alert = msg;
+  rt.alertId++;
+  Serial.printf("[ROTINA] %s\n", msg.c_str());
+}
+
+static void rtPhase(Phase p) {
+  rt.ph = p;
+  rt.phaseMs = millis();
+}
+
+static void rtCancel(const String &why) {
+  cmd.heatOn = false;
+  rt.sp = NAN;
+  rtPhase(PH_OFF);
+  if (roasting) stopRoast("rotina cancelada");
+  cmd.fanReq = 0;   // se ainda estiver quente, coolingRequired() mantém a fan ligada
+  rtAlert(why);
+}
+
+static void rtToCool(const String &why) {
+  cmd.heatOn = false;
+  rt.sp = NAN;
+  cmd.fanReq = rcfg.fanCool;
+  rtPhase(PH_COOL);
+  rtAlert(why + (LOGGER_ONLY ? " - desligue o aquecimento e resfrie o café" : " - resfriando"));
+}
+
+static void rtCharge() {
+  rtPhase(PH_ROAST);
+  rt.tp = false;
+  rt.minBt = bt.valid() ? bt.c : NAN;
+  if (!roasting) startRoast();   // o tempo zero da torra é a carga
+  String pn = routineProfileName();
+  roastProfile = (pn.length() ? pn + " - rotina " : "Rotina ") + String(rcfg.ror, 1) + " °C/min até " + String(rcfg.final_, 0) + " °C";
+  rtAlert("Café colocado - torra iniciada");
+}
+
+static const char *routineStart() {
+  if (routineActive()) return "A rotina já está em andamento";
+  if (roasting) return "Finalize a torra atual antes";
+  if (!bt.valid()) return "Termopar BT sem leitura";
+  if (!LOGGER_ONLY) {
+    if (faultLatched) return "Falha travada - veja o aviso";
+    if (!zcOk()) return "Sem zero-cross: módulo da fan sem rede/sinal";
+  }
+  cmd.mode = MODE_ROUTINE;
+  cmd.fanReq = rcfg.fan;
+  cmd.heatOn = !LOGGER_ONLY;   // as travas continuam valendo: se algo estiver errado, desarma e a rotina para
+  pidInteg = 0;
+  pidLastInput = NAN;
+  rt.histN = rt.histI = 0;
+  rt.sp = rcfg.preheat;
+  rtPhase(PH_PREHEAT);
+  Serial.printf("[ROTINA] pré-aquecendo até %.0f °C\n", rcfg.preheat);
+  return nullptr;
+}
+
+static float rtHistMax() {
+  float m = -1000;
+  for (uint8_t i = 0; i < rt.histN; i++) m = max(m, rt.hist[i]);
+  return m;
+}
+
+static void routineStep(uint32_t now) {
+  if (now - rt.lastMs < 500) return;
+  float dt = (now - rt.lastMs) / 1000.0f;
+  rt.lastMs = now;
+  if (!routineActive()) { rt.sp = NAN; return; }
+
+  bool ok = bt.valid();
+  float b = bt.c;
+  uint32_t phS = (now - rt.phaseMs) / 1000;
+
+  // Torra encerrada por fora (botão "Finalizar torra" ou tempo máximo): vai para o resfriamento
+  if (rt.ph == PH_ROAST && !roasting) { rtToCool("Torra finalizada"); return; }
+
+  // Resistência desarmada (trava, PARAR ou falha) durante o aquecimento: a rotina não religa sozinha
+  if (!LOGGER_ONLY && routineHeating() && !cmd.heatOn) {
+    String why = blockMsg ? blockMsg : faultLatched ? faultMsg.c_str() : "resistência desligada";
+    if (rt.ph == PH_ROAST) rtToCool("Torra interrompida: " + why);
+    else rtCancel("Rotina cancelada: " + why);
+    return;
+  }
+
+  switch (rt.ph) {
+    case PH_PREHEAT:
+      rt.sp = rcfg.preheat;
+      cmd.fanReq = rcfg.fan;
+      if (ok && b >= rcfg.preheat - RT_READY_BAND_C) {
+        rtPhase(PH_READY);
+        rt.histN = rt.histI = 0;
+        rtAlert("Pré-aquecido (" + String(b, 0) + " °C) - pode colocar o café");
+      } else if (phS >= RT_PREHEAT_MAX_S) {
+        rtCancel("Pré-aquecimento não chegou a " + String(rcfg.preheat, 0) + " °C em " + String(RT_PREHEAT_MAX_S / 60) + " min");
+      }
+      break;
+
+    case PH_READY:
+      rt.sp = rcfg.preheat;
+      cmd.fanReq = rcfg.fan;
+      if (ok && now - rt.histMs >= 1000) {
+        rt.histMs = now;
+        rt.hist[rt.histI] = b;
+        rt.histI = (rt.histI + 1) % RT_CHARGE_WINDOW_S;
+        if (rt.histN < RT_CHARGE_WINDOW_S) rt.histN++;
+      }
+      if (ok && rt.histN && rtHistMax() - b >= rcfg.drop) rtCharge();
+      else if (phS >= RT_READY_MAX_S) rtCancel("Café não foi colocado em " + String(RT_READY_MAX_S / 60) + " min - rotina cancelada");
+      break;
+
+    case PH_ROAST:
+      cmd.fanReq = rcfg.fan;
+      if (ok && b >= rcfg.final_) {
+        rtToCool("Temperatura final atingida (" + String(b, 1) + " °C)");
+        break;
+      }
+      if (!rt.tp) {
+        rt.sp = rcfg.preheat;   // até a virada: mesma referência do pré-aquecimento (potência alta)
+        if (ok) {
+          if (isnan(rt.minBt) || b < rt.minBt) rt.minBt = b;
+          uint32_t rs = roastSeconds();
+          if ((rs >= RT_TP_MIN_S && b >= rt.minBt + RT_TP_RISE_C) || rs >= RT_TP_TIMEOUT_S) {
+            rt.tp = true;
+            rt.tpS = rs;
+            rt.sp = b;   // a rampa parte do BT atual
+            Serial.printf("[ROTINA] virada em %lu s (mín %.1f °C), rampa de %.1f °C/min\n", (unsigned long)rs, rt.minBt, rcfg.ror);
+          }
+        }
+      } else if (ok && rt.sp < b + RT_RAMP_LEAD_C) {
+        // Rampa: o alvo sobe a RoR constante; se o BT não acompanha, o alvo espera por ele
+        rt.sp += rcfg.ror * dt / 60.0f;
+      }
+      break;
+
+    case PH_COOL:
+      rt.sp = NAN;
+      cmd.heatOn = false;
+      cmd.fanReq = rcfg.fanCool;
+      if (ok && b <= rcfg.coolEnd) {
+        rtPhase(PH_DONE);
+        cmd.fanReq = 0;
+        stopRoast("rotina concluída");
+        rtAlert("Café pronto! (" + String(b, 0) + " °C)");
+      }
+      break;
+
+    default:
+      break;
+  }
+}
+
+// Parâmetros da rotina vindos da página (só os presentes); nullptr = ok
+static const char *parseRoutineCfg(RoutineCfg &c) {
+  static char err[80];
+  auto num = [](const char *k, float &v) { if (server.hasArg(k)) v = server.arg(k).toFloat(); };
+  auto pct = [](const char *k, uint8_t &v) { if (server.hasArg(k)) v = constrain(server.arg(k).toInt(), 0, 100); };
+  num("preheat", c.preheat); num("ror", c.ror); num("final", c.final_); num("cool", c.coolEnd); num("drop", c.drop);
+  pct("fan", c.fan); pct("fan_cool", c.fanCool);
+  float tmax = BT_MAX_C - 10;
+  if (!(c.preheat >= 50 && c.preheat <= tmax)) snprintf(err, sizeof err, "Pré-aquecimento entre 50 e %.0f °C", tmax);
+  else if (!(c.ror >= 1 && c.ror <= 30)) snprintf(err, sizeof err, "RoR entre 1 e 30 °C/min");
+  else if (!(c.final_ >= 100 && c.final_ <= tmax)) snprintf(err, sizeof err, "Temperatura final entre 100 e %.0f °C", tmax);
+  else if (!(c.coolEnd >= 25 && c.coolEnd <= 100)) snprintf(err, sizeof err, "Fim do resfriamento entre 25 e 100 °C");
+  else if (!(c.drop >= 3 && c.drop <= 60)) snprintf(err, sizeof err, "Queda da carga entre 3 e 60 °C");
+  else if (c.fan < FAN_MIN_PCT_FOR_HEAT) snprintf(err, sizeof err, "Fan da torra precisa ser >= %d %%", FAN_MIN_PCT_FOR_HEAT);
+  else if (c.fanCool < COOLDOWN_FAN_PCT) snprintf(err, sizeof err, "Fan do resfriamento precisa ser >= %d %%", COOLDOWN_FAN_PCT);
+  else return nullptr;
+  return err;
+}
+
+// Copia pré-aquecimento / RoR do perfil ativo para a rotina; true se mudou algo
+static bool applyProfileToRoutine() {
+  bool ch = false;
+  if (!isnan(prof.preheat)) { rcfg.preheat = prof.preheat; ch = true; }
+  if (!isnan(prof.ror)) { rcfg.ror = prof.ror; ch = true; }
+  if (ch) Serial.printf("[ROTINA] parâmetros do perfil %s: pré %.0f °C, RoR %.1f °C/min\n", prof.name.c_str(), rcfg.preheat, rcfg.ror);
+  return ch;
+}
+
+static void saveRoutineCfg() {
+  File f = LittleFS.open("/routine.txt", "w");
+  if (!f) return;
+  f.printf("preheat=%.1f\nror=%.1f\nfinal=%.1f\ncool=%.1f\ndrop=%.1f\nfan=%u\nfan_cool=%u\n",
+           rcfg.preheat, rcfg.ror, rcfg.final_, rcfg.coolEnd, rcfg.drop, rcfg.fan, rcfg.fanCool);
+  f.close();
+}
+
+static void loadRoutineCfg() {
+  File f = LittleFS.open("/routine.txt", "r");
+  if (!f) return;
+  RoutineCfg c = rcfg;
+  while (f.available()) {
+    String l = f.readStringUntil('\n');
+    int i = l.indexOf('=');
+    if (i < 0) continue;
+    String k = l.substring(0, i);
+    float v = l.substring(i + 1).toFloat();
+    if (k == "preheat") c.preheat = v;
+    else if (k == "ror") c.ror = v;
+    else if (k == "final") c.final_ = v;
+    else if (k == "cool") c.coolEnd = v;
+    else if (k == "drop") c.drop = v;
+    else if (k == "fan") c.fan = constrain((int)v, 0, 100);
+    else if (k == "fan_cool") c.fanCool = constrain((int)v, 0, 100);
+  }
+  // Só aceita se continuar válido com os limites atuais do config.h
+  if (c.preheat >= 50 && c.preheat <= BT_MAX_C - 10 && c.ror >= 1 && c.ror <= 30 && c.final_ >= 100 &&
+      c.final_ <= BT_MAX_C - 10 && c.coolEnd >= 25 && c.coolEnd <= 100 && c.drop >= 3 && c.drop <= 60 &&
+      c.fan >= FAN_MIN_PCT_FOR_HEAT && c.fanCool >= COOLDOWN_FAN_PCT)
+    rcfg = c;
 }
 
 // =================================================================
@@ -402,11 +684,12 @@ static const char *heatBlockReason(bool *disarm) {
   if (REQUIRE_SENSOR_FOR_HEAT && !bt.valid() && !et.valid()) return "Nenhum termopar válido";
   if (cmd.mode != MODE_MANUAL && !bt.valid()) return "Controle por temperatura precisa do BT";
   if (cmd.mode == MODE_PROFILE) {
-    if (!prof.n) return "Nenhum perfil carregado";
+    if (prof.n < 2) return "O perfil ativo não tem curva de BT";
     if (!roasting) return "Inicie a torra para seguir o perfil";
     if (profileDone) return "Perfil terminou";
   }
-  if (millis() - lastClientMs > CLIENT_TIMEOUT_MS) return "Página sem comunicação";
+  if (cmd.mode == MODE_ROUTINE && !routineHeating()) return "Inicie a rotina de torra";
+  if (millis() - lastClientMs > (routineActive() ? RT_CLIENT_TIMEOUT_MS : CLIENT_TIMEOUT_MS)) return "Página sem comunicação";
   *disarm = false;
   if (millis() - fanOnSince < FAN_SPINUP_MS) return "Aguardando a fan acelerar";
   return nullptr;
@@ -422,15 +705,13 @@ static float pidStep(float dtS) {
   return constrain(PID_KP * err + pidInteg - PID_KD * d, 0.0f, 100.0f);
 }
 
-static uint32_t roastSeconds() { return roasting ? (millis() - roastStartMs) / 1000 : 0; }
-
 // Alvo, fan, travas e resistência (não usado no modo só registro)
 static void controlOutputs(uint32_t now) {
   // Alvo de temperatura (e fan, no modo perfil)
   spNow = NAN;
   if (cmd.mode == MODE_AUTO) {
     spNow = cmd.setpoint;
-  } else if (cmd.mode == MODE_PROFILE && roasting && prof.n && !profileDone) {
+  } else if (cmd.mode == MODE_PROFILE && roasting && prof.n >= 2 && !profileDone) {
     float t = (now - roastStartMs) / 1000.0f;
     if (t > prof.pts[prof.n - 1].t) {
       profileDone = true;
@@ -439,6 +720,8 @@ static void controlOutputs(uint32_t now) {
     } else {
       spNow = profileAt(t, &cmd.fanReq);
     }
+  } else if (cmd.mode == MODE_ROUTINE) {
+    spNow = rt.sp;
   }
 
   // Fan: o pedido, mas com mínimo forçado em falha / resfriamento
@@ -496,11 +779,12 @@ static void controlLoop() {
   }
 
   if (roasting && roastSeconds() >= ROAST_MAX_S) stopRoast("tempo máximo atingido");
+  routineStep(now);
 
   if (LOGGER_ONLY) {
     // Só registro: nada de travas nem saídas, só garante que tudo fica desligado
     cmd.heatOn = false;
-    spNow = NAN;
+    spNow = rt.sp;   // alvo da rotina aparece no gráfico como guia
     blockMsg = nullptr;
     heatOutPct = 0;
     if (fanOut) setFan(0);
@@ -529,7 +813,7 @@ static void appendTemp(String &s, const char *key, const Thermo &t) {
 }
 
 static const char *modeName(Mode m) {
-  return m == MODE_AUTO ? "auto" : m == MODE_PROFILE ? "profile" : "manual";
+  return m == MODE_AUTO ? "auto" : m == MODE_PROFILE ? "profile" : m == MODE_ROUTINE ? "routine" : "manual";
 }
 
 static void handleState() {
@@ -557,10 +841,26 @@ static void handleState() {
   s += ",\"roast_t\":" + String(roastSeconds());
   s += ",\"roast_n\":" + String(roastN);
   s += ",\"roast_id\":" + String(roastId);
-  s += ",\"prof_id\":" + jsonStr(prof.n ? prof.id : String());
-  s += ",\"prof_name\":" + jsonStr(prof.n ? prof.name : String());
+  s += ",\"prof_id\":" + jsonStr(prof.id);
+  s += ",\"prof_name\":" + jsonStr(prof.name);
   s += ",\"prof_done\":" + String(profileDone ? "true" : "false");
   s += ",\"logger\":" + String(LOGGER_ONLY ? "true" : "false");
+  s += ",\"rt\":{\"ph\":\"" + String(phaseName(rt.ph)) + "\"";
+  s += ",\"t\":" + String((millis() - rt.phaseMs) / 1000);
+  s += ",\"sp\":" + jsonNum(rt.sp, 1);
+  s += ",\"tp\":" + String(rt.tp ? "true" : "false");
+  s += ",\"tp_t\":" + String(rt.tpS);
+  s += ",\"alert\":" + jsonStr(rt.alert);
+  s += ",\"aid\":" + String(rt.alertId);
+  s += ",\"preheat\":" + String(rcfg.preheat, 1);
+  s += ",\"ror\":" + String(rcfg.ror, 1);
+  s += ",\"final\":" + String(rcfg.final_, 1);
+  s += ",\"cool\":" + String(rcfg.coolEnd, 1);
+  s += ",\"drop\":" + String(rcfg.drop, 1);
+  s += ",\"fan\":" + String(rcfg.fan);
+  s += ",\"fan_cool\":" + String(rcfg.fanCool);
+  s += ",\"prof\":" + jsonStr(routineProfileName());
+  s += "}";
   s += ",\"uptime\":" + String(millis() / 1000);
   s += "}";
   server.send(200, "application/json", s);
@@ -570,6 +870,11 @@ static void handleCmd() {
   lastClientMs = millis();
   if (LOGGER_ONLY && (server.hasArg("heat") || server.hasArg("fan") || server.hasArg("mode") || server.hasArg("power"))) {
     server.send(409, "text/plain", "Modo só registro (LOGGER_ONLY): fan e resistência desativadas no firmware");
+    return;
+  }
+  if (routineActive() && (server.hasArg("fan") || server.hasArg("mode") || server.hasArg("power") ||
+                          server.arg("heat") == "1")) {
+    server.send(409, "text/plain", "Rotina em andamento: use os botões da rotina (ou Cancelar)");
     return;
   }
   bool profileRunning = cmd.mode == MODE_PROFILE && roasting;
@@ -626,13 +931,42 @@ static void handleReset() {
 static void handleRoastStart() {
   lastClientMs = millis();
   if (roasting) { server.send(409, "text/plain", "Já existe uma torra em andamento"); return; }
-  if (cmd.mode == MODE_PROFILE && !prof.n) { server.send(409, "text/plain", "Escolha um perfil antes de iniciar"); return; }
+  if (routineActive()) { server.send(409, "text/plain", "Rotina em andamento"); return; }
+  if (cmd.mode == MODE_PROFILE && prof.n < 2) { server.send(409, "text/plain", "Escolha um perfil com curva de BT antes de iniciar"); return; }
   startRoast();
   handleState();
 }
 
 static void handleRoastStop() {
-  stopRoast("finalizada pelo usuário");
+  if (rt.ph == PH_ROAST) rtToCool("Torra finalizada pelo usuário");   // continua registrando o resfriamento
+  else stopRoast("finalizada pelo usuário");
+  handleState();
+}
+
+// POST /api/routine  do=start|cfg|charge|end|abort  (+ parâmetros em start/cfg)
+static void handleRoutine() {
+  lastClientMs = millis();
+  String a = server.arg("do");
+  if (a == "start" || a == "cfg") {
+    RoutineCfg c = rcfg;
+    const char *e = parseRoutineCfg(c);
+    if (e) { server.send(400, "text/plain", e); return; }
+    rcfg = c;
+    saveRoutineCfg();
+    if (a == "start" && (e = routineStart())) { server.send(409, "text/plain", e); return; }
+  } else if (a == "charge") {
+    if (rt.ph != PH_PREHEAT && rt.ph != PH_READY) { server.send(409, "text/plain", "A rotina não está esperando o café"); return; }
+    rtCharge();
+  } else if (a == "end") {
+    if (rt.ph != PH_ROAST) { server.send(409, "text/plain", "Não há torra da rotina em andamento"); return; }
+    rtToCool("Torra finalizada pelo usuário");
+  } else if (a == "abort") {
+    if (routineActive()) rtCancel("Rotina cancelada pelo usuário");
+    else rt.ph = PH_OFF;   // "OK" depois do café pronto
+  } else {
+    server.send(400, "text/plain", "do inválido");
+    return;
+  }
   handleState();
 }
 
@@ -661,7 +995,7 @@ static void handleLastRoast() {
 }
 
 static void handleProfiles() {
-  String s = "{\"active\":" + jsonStr(prof.n ? prof.id : String()) + ",\"items\":[";
+  String s = "{\"active\":" + jsonStr(prof.id) + ",\"items\":[";
   File dir = LittleFS.open("/p");
   bool first = true;
   for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
@@ -705,7 +1039,7 @@ static void handleProfileSave() {
     server.send(409, "text/plain", "Limite de " + String(PROFILE_MAX_FILES) + " perfis atingido, exclua algum");
     return;
   }
-  bool isActive = prof.n && prof.id == p.id;
+  bool isActive = prof.id.length() && prof.id == p.id;
   if (isActive && roasting && cmd.mode == MODE_PROFILE) {
     server.send(409, "text/plain", "Este perfil está sendo usado na torra atual");
     return;
@@ -721,12 +1055,12 @@ static void handleProfileSave() {
 static void handleProfileDelete() {
   String id = server.arg("id");
   if (!validId(id) || !LittleFS.exists(profPath(id))) { server.send(404, "text/plain", "Perfil não encontrado"); return; }
-  if (prof.n && prof.id == id) {
+  if (prof.id.length() && prof.id == id) {
     if (roasting && cmd.mode == MODE_PROFILE) {
       server.send(409, "text/plain", "Este perfil está sendo usado na torra atual");
       return;
     }
-    prof.n = 0;
+    prof = Profile();
     LittleFS.remove("/active.txt");
   }
   LittleFS.remove(profPath(id));
@@ -744,6 +1078,7 @@ static void handleProfileUse() {
   prof = p;
   File f = LittleFS.open("/active.txt", "w");
   if (f) { f.print(id); f.close(); }
+  if (applyProfileToRoutine()) saveRoutineCfg();
   handleState();
 }
 
@@ -790,6 +1125,7 @@ static void setupStorage() {
     return;
   }
   if (!LittleFS.exists("/p")) LittleFS.mkdir("/p");
+  loadRoutineCfg();
   File f = LittleFS.open("/active.txt", "r");
   if (f) {
     String id = f.readString();
@@ -844,6 +1180,7 @@ void setup() {
   server.on("/api/roast/start", HTTP_POST, handleRoastStart);
   server.on("/api/roast/stop", HTTP_POST, handleRoastStop);
   server.on("/api/roast", HTTP_GET, handleRoastLog);
+  server.on("/api/routine", HTTP_POST, handleRoutine);
   server.on("/api/last", HTTP_GET, handleLastRoast);
   server.on("/api/profiles", HTTP_GET, handleProfiles);
   server.on("/api/profile", HTTP_GET, handleProfileGet);
@@ -876,6 +1213,7 @@ void loop() {
     if (USE_ET) Serial.printf("BT %6.1f  ET %6.1f  ", bt.c, et.c);
     else Serial.printf("BT %6.1f  ", bt.c);
     if (!bt.valid()) Serial.printf("(BT: %s, bruto 0x%08lX)  ", thermoFaultStr(bt), (unsigned long)bt.raw);
+    if (routineActive()) Serial.printf("[%s alvo %.1f] ", phaseName(rt.ph), rt.sp);
     if (LOGGER_ONLY) Serial.println(roasting ? "[torra]" : "");
     else Serial.printf("fan %3u%%  ZC %5.1f Hz  heat %5.1f%%  %s%s\n",
                        fanOut, zcHz, heatOutPct, roasting ? "[torra] " : "", blockMsg ? blockMsg : "");

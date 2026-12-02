@@ -286,6 +286,24 @@ pio device monitor
 
 > A **primeira** compilação baixa o toolchain do ESP32 e pode levar vários minutos.
 
+#### Gravar pelo Wi-Fi (OTA), placa da pipoqueira
+
+Depois que a placa estiver montada no torrador, dá para gravar sem o cabo:
+
+```bash
+pio run -e esp32-c3-supermini-ota -t upload
+```
+
+- O computador precisa estar na mesma rede que o torrador (ou conectado no AP `Torrador`; aí troque
+  `upload_port` para `192.168.4.1`). Se o `torrador.local` não resolver, use o IP:
+  `pio run -e esp32-c3-supermini-ota -t upload --upload-port 10.x.x.x`.
+- A senha é `OTA_PASS` do `.env` (padrão `torra1234`); o firmware e o upload usam a mesma automaticamente.
+- **Só grava com o torrador parado:** sem torra, sem rotina, resistência desarmada, motor desligado e
+  fora do resfriamento. Fora disso o ESP nem responde (`No response from the ESP`).
+- A tabela de partições com OTA (`partitions_ota.csv`) só entra numa gravação **pelo USB**
+  (`env:esp32-c3-supermini`). Trocar a tabela apaga o LittleFS (perfis e última torra).
+- Depois de gravar, a placa reinicia sozinha (~15 s até voltar para a rede).
+
 ### 4. Abrir a página
 
 O monitor serial mostra o endereço logo no boot:
@@ -519,6 +537,7 @@ curl -X POST http://torrador.local/api/cmd -d fan=60
 
 ```
 ├── platformio.ini       # placas, partição da flash e script do .env
+├── partitions_ota.csv   # partições da placa da pipoqueira (com OTA)
 ├── scheme/              # mapas da placa da pipoqueira e da caixa, ligações, pinos (info.txt)
 ├── .env.example         # modelo de configuração do Wi-Fi (copie para .env)
 ├── scripts/
@@ -534,4 +553,5 @@ Detalhes de implementação:
 - **Motor (placa da pipoqueira):** liga/desliga pelo K1; o IO0 confirma os 24 V e `motorUpdate()` garante a ordem MOC → K1 ao desligar.
 - **Fan (montagem antiga):** a interrupção do zero-cross agenda, via `esp_timer`, o disparo do TRIAC com atraso proporcional à velocidade.
 - **Resistência:** PWM lento (janela de 1 s) no SSR ou no MOC3043.
-- **Armazenamento:** perfis e última torra ficam no LittleFS (partição `huge_app`: 3 MB de programa e ~900 KB de arquivos, sem OTA).
+- **Armazenamento:** perfis e última torra ficam no LittleFS. Placa da pipoqueira: `partitions_ota.csv` (2 × 1,6 MB de programa para OTA + 640 KB de arquivos). Montagem antiga: `huge_app` (3 MB de programa e ~900 KB de arquivos, sem OTA).
+- **OTA:** ArduinoOTA, só atendido com o torrador parado; o watchdog é suspenso durante a autenticação e a gravação.

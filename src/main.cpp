@@ -18,6 +18,9 @@
 #include <esp_timer.h>
 #include <esp_task_wdt.h>
 #include "config.h"
+#if OTA_ENABLED
+#include <ArduinoOTA.h>
+#endif
 #include "web_page.h"
 
 // ---------------- Termopares ----------------
@@ -1321,6 +1324,52 @@ static void wifiLoop() {
   }
 }
 
+// =================================================================
+// Gravação pelo Wi-Fi (ArduinoOTA). Só escuta com o torrador parado: a gravação trava o loop
+// por vários segundos, então nada pode estar aquecendo, girando ou registrando.
+// =================================================================
+#if OTA_ENABLED
+static bool otaIdle() {
+  return !roasting && !routineActive() && !cmd.heatOn && !heaterPin && fanOut == 0 && !coolingRequired();
+}
+
+static void setupOta() {
+  ArduinoOTA.setHostname(HOSTNAME);
+  ArduinoOTA.setPassword(OTA_PASS);
+  ArduinoOTA.setMdnsEnabled(false);   // o MDNS.begin() já é feito em setupWifi()
+  ArduinoOTA.onStart([] {
+    cmd.heatOn = false;
+    cmd.fanReq = 0;
+    setHeater(false);
+    setFan(0);
+#if HW_POPPER
+    writeMotor(false);   // otaIdle() garante que já estava parado
+#endif
+    LittleFS.end();
+    Serial.println("[OTA] gravando firmware novo pelo Wi-Fi");
+  });
+  ArduinoOTA.onProgress([](unsigned int done, unsigned int total) {
+    static unsigned last = 0;
+    unsigned pct = total ? done * 100 / total : 0;
+    if (pct / 10 != last / 10) Serial.printf("[OTA] %u%%\n", pct);
+    last = pct;
+  });
+  ArduinoOTA.onEnd([] { Serial.println("[OTA] concluído, reiniciando"); });
+  ArduinoOTA.onError([](ota_error_t e) { Serial.printf("[OTA] erro %u\n", (unsigned)e); });
+  ArduinoOTA.begin();
+  MDNS.enableArduino(3232, true);   // anuncia o serviço OTA (com senha) no mDNS
+}
+
+static void otaLoop() {
+  if (!otaIdle()) return;
+  // A autenticação (PBKDF2-SHA256) leva vários segundos no C3 e a gravação também trava o loop:
+  // o watchdog é suspenso só aqui, com tudo desligado (otaIdle)
+  esp_task_wdt_delete(NULL);
+  ArduinoOTA.handle();
+  esp_task_wdt_add(NULL);
+}
+#endif
+
 static void setupStorage() {
   if (!LittleFS.begin(true)) {   // true = formata na primeira vez
     Serial.println("[ERRO] LittleFS indisponível: perfis e última torra não serão salvos");
@@ -1390,6 +1439,9 @@ void setup() {
 
   setupStorage();
   setupWifi();
+#if OTA_ENABLED
+  setupOta();
+#endif
 
   server.on("/", HTTP_GET, [] { server.send_P(200, "text/html", INDEX_HTML); });
   server.on("/api/state", HTTP_GET, handleState);
@@ -1426,6 +1478,9 @@ void loop() {
   controlLoop();
   server.handleClient();
   wifiLoop();
+#if OTA_ENABLED
+  otaLoop();
+#endif
 
   static uint32_t lastLog = 0;
   if (millis() - lastLog >= 1000) {

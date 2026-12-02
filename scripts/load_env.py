@@ -4,8 +4,9 @@ Import("env")
 import os
 
 KEYS = ("WIFI_SSID", "WIFI_PASS", "WIFI_EAP_USER", "WIFI_EAP_IDENTITY", "WIFI_EAP_METHOD",
-        "AP_SSID", "AP_PASS", "HOSTNAME")
+        "AP_SSID", "AP_PASS", "HOSTNAME", "OTA_PASS")
 path = os.path.join(env.subst("$PROJECT_DIR"), ".env")
+ota_pass = "torra1234"   # mesma senha padrão de OTA_PASS em src/config.h
 
 if not os.path.isfile(path):
     print("[env] .env não encontrado: usando os padrões de src/config.h (modo AP). Veja .env.example")
@@ -20,5 +21,11 @@ else:
                 value = value[1:-1]
             if key in KEYS:
                 env.Append(CPPDEFINES=[(key, env.StringifyMacro(value))])
+                if key == "OTA_PASS" and value:
+                    ota_pass = value
             else:
                 print("[env] variável desconhecida ignorada: %s" % key)
+
+# Gravação pelo Wi-Fi: o espota precisa da mesma senha que foi gravada no firmware
+if env.subst("$UPLOAD_PROTOCOL") == "espota":
+    env.Append(UPLOAD_FLAGS=["--auth=" + ota_pass])

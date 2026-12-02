@@ -32,6 +32,13 @@
 #ifndef HOSTNAME
 #define HOSTNAME      "torrador"       // http://torrador.local (modo estação)
 #endif
+// Gravação pelo Wi-Fi (ArduinoOTA). Precisa de uma tabela de partições com OTA (partitions_ota.csv).
+#ifndef OTA_ENABLED
+#define OTA_ENABLED   HW_POPPER
+#endif
+#ifndef OTA_PASS
+#define OTA_PASS      "torra1234"
+#endif
 #define WIFI_CONNECT_MS   15000   // no boot: tempo tentando a rede cadastrada antes de subir o AP
 #define WIFI_LOST_MS      30000   // rede caiu depois do boot: tempo sem conexão até subir o AP
 #define WIFI_RETRY_MS     60000   // com o AP no ar: intervalo entre tentativas de voltar para a rede

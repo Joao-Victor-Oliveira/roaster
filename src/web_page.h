@@ -34,6 +34,7 @@ summary{cursor:pointer}
 </style></head><body><main>
 <h1>☕ Torrador <span id="conn" class="pill">…</span> <span id="logger" class="pill hide">só registro</span></h1>
 <div id="fault" class="banner fault hide"></div>
+<div id="resetw" class="banner block hide"></div>
 <div id="alert" class="banner alert hide"><span id="alerttx"></span><button id="alertok">OK</button></div>
 
 <div class="temps" id="temps">
@@ -200,6 +201,7 @@ function renderRoutine(s){const r=s.rt,ph=r.ph,act=ph!='off'&&ph!='done',order=[
 
 function setIfIdle(id,v){if(!editing[id]||Date.now()-editing[id]>1500)$(id).value=v}
 function render(s){S=s;const rtAct=renderRoutine(s);
+  $('resetw').classList.toggle('hide',!s.reset||s.uptime>900);$('resetw').textContent='A placa reiniciou sozinha há '+fmtT(s.uptime)+': '+s.reset;
   for(const id of['fancard','heatcard','stop','lg_heat'])$(id).classList.toggle('hide',s.logger);$('logger').classList.toggle('hide',!s.logger);
   $('bt').textContent=fmt(s.bt);$('et').textContent=fmt(s.et);$('bt_err').textContent=s.bt_err;$('et_err').textContent=s.et_err;
   $('et_card').classList.toggle('hide',!s.et_on);$('lg_et').classList.toggle('hide',!s.et_on);

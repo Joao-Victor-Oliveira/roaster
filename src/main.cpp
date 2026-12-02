@@ -16,6 +16,7 @@
 #include <LittleFS.h>
 #include <esp_timer.h>
 #include <esp_task_wdt.h>
+#include <esp_system.h>
 #include "config.h"
 #if OTA_ENABLED
 #include <ArduinoOTA.h>
@@ -75,6 +76,8 @@ uint32_t fanOnSince = 0;     // quando a fan passou do mínimo
 uint32_t heaterLastOnMs = 0;
 bool heaterEverOn = false;
 uint32_t lastClientMs = 0;
+static volatile uint32_t ctrlAliveMs = 0;   // última volta completa do controle (vigia da resistência)
+static const char *resetWhy = "";           // motivo do último reset, se foi anormal (vazio = normal)
 float pidInteg = 0, pidLastInput = NAN;
 
 // ---------------- Perfil ativo ----------------
@@ -985,6 +988,51 @@ static void controlLoop() {
     roastLastLogMs += 1000;
     logSample();
   }
+  ctrlAliveMs = millis();
+}
+
+// Vigia da resistência (task do esp_timer, prioridade acima do loop): se o loop ficar preso
+// (cliente Wi-Fi lento, gravação na flash...), o PWM lento pararia com o MOC/SSR ligado.
+// Aqui só desliga o pino; quando o loop volta, setHeater() retoma o controle normal.
+static void onHeaterWatch(void *) {
+  if (millis() - ctrlAliveMs > HEATER_STALL_MS) digitalWrite(PIN_HEATER, LOW);
+}
+
+// Motivo do reset. Os anormais ficam em resetWhy (aparece na página) e em /resets.txt (últimos 10).
+static void checkResetReason() {
+  esp_reset_reason_t r = esp_reset_reason();
+  const char *why;
+  bool bad = true;
+  switch (r) {
+    case ESP_RST_POWERON: why = "ligada"; bad = false; break;
+    case ESP_RST_SW: why = "reinício pelo firmware"; bad = false; break;
+    case ESP_RST_EXT: why = "botão de reset"; bad = false; break;
+#if ESP_IDF_VERSION_MAJOR >= 5
+    case ESP_RST_USB: why = "reset pela USB"; bad = false; break;
+#endif
+    case ESP_RST_BROWNOUT: why = "queda de tensão (brownout) - alimentação do ESP"; break;
+    case ESP_RST_TASK_WDT: why = "watchdog (loop travado)"; break;
+    case ESP_RST_INT_WDT: why = "watchdog de interrupção"; break;
+    case ESP_RST_WDT: why = "watchdog do chip"; break;
+    case ESP_RST_PANIC: why = "erro do firmware (panic)"; break;
+    default: why = "desconhecido"; break;
+  }
+  Serial.printf("Reset: %s (%d)\n", why, (int)r);
+  if (!bad) return;
+  resetWhy = why;
+  String hist;
+  File f = LittleFS.open("/resets.txt", "r");
+  if (f) { hist = f.readString(); f.close(); }
+  hist += why;
+  hist += '\n';
+  for (;;) {
+    int lines = 0;
+    for (char c : hist) lines += c == '\n';
+    if (lines <= 10) break;
+    hist.remove(0, hist.indexOf('\n') + 1);
+  }
+  f = LittleFS.open("/resets.txt", "w");
+  if (f) { f.print(hist); f.close(); }
 }
 
 // =================================================================
@@ -1053,6 +1101,7 @@ static void handleState() {
   s += ",\"fan_cool\":" + String(rcfg.fanCool);
   s += ",\"prof\":" + jsonStr(routineProfileName());
   s += "}";
+  s += ",\"reset\":" + jsonStr(resetWhy);
   s += ",\"uptime\":" + String(millis() / 1000);
   s += "}";
   server.send(200, "application/json", s);
@@ -1486,6 +1535,16 @@ void setup() {
 #endif
 
   setupStorage();
+  checkResetReason();
+
+  esp_timer_create_args_t watchArgs = {};
+  watchArgs.callback = onHeaterWatch;
+  watchArgs.name = "heater_watch";
+  esp_timer_handle_t watchTimer;
+  esp_timer_create(&watchArgs, &watchTimer);
+  ctrlAliveMs = millis();
+  esp_timer_start_periodic(watchTimer, 100000);   // 100 ms
+
   setupWifi();
 #if OTA_ENABLED
   setupOta();

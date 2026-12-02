@@ -171,4 +171,7 @@
 #define COOLDOWN_TEMP_C        60.0f   // acima disso a fan não desliga (resfriamento)
 #define COOLDOWN_FAN_PCT       60      // fan mínima durante o resfriamento
 #define COOLDOWN_MIN_MS        30000   // após desligar a resistência, fan fica ligada no mínimo esse tempo
-#define WDT_TIMEOUT_S          3       // loop travado -> reinicia (saídas voltam a LOW)
+// O servidor web pode segurar o loop até 5 s (HTTP_MAX_*_WAIT do WebServer) com um cliente de sinal
+// fraco; o watchdog fica acima disso e quem protege a resistência num travamento é o HEATER_STALL_MS.
+#define WDT_TIMEOUT_S          15      // loop travado por mais que isso -> reinicia (saídas voltam a LOW)
+#define HEATER_STALL_MS        300     // controle sem rodar por esse tempo -> timer desliga a resistência

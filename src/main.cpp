@@ -10,7 +10,6 @@
 
 #include <Arduino.h>
 #include <driver/gpio.h>
-#include <SPI.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
@@ -280,13 +279,26 @@ static void setHeater(bool on) {
 // =================================================================
 // MAX6675 / MAX31855 (TC_CHIP em config.h)
 // =================================================================
+// Leitura por bit-bang (~100 kHz): os dois chips são lentos e só enviam dados, e assim não depende
+// do periférico SPI de cada ESP. O bit sai na borda de descida do SCK e é lido com o SCK em alto.
+static uint32_t tcShiftIn(int cs, uint8_t bits) {
+  uint32_t v = 0;
+  digitalWrite(cs, LOW);
+  delayMicroseconds(10);   // MAX6675: CS em baixo -> 1º bit válido em até 100 ns; folga
+  for (uint8_t i = 0; i < bits; i++) {
+    digitalWrite(PIN_TC_SCK, LOW);
+    delayMicroseconds(5);
+    v = (v << 1) | (digitalRead(PIN_TC_MISO) ? 1 : 0);
+    digitalWrite(PIN_TC_SCK, HIGH);
+    delayMicroseconds(5);
+  }
+  digitalWrite(PIN_TC_SCK, LOW);
+  digitalWrite(cs, HIGH);
+  return v;
+}
+
 static void readThermo(Thermo &t) {
-  SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
-  digitalWrite(t.cs, LOW);
-  delayMicroseconds(1);
-  uint32_t v = TC_CHIP == 6675 ? SPI.transfer16(0) : SPI.transfer32(0);
-  digitalWrite(t.cs, HIGH);
-  SPI.endTransaction();
+  uint32_t v = tcShiftIn(t.cs, TC_CHIP == 6675 ? 16 : 32);
   t.raw = v;
 
   if (TC_CHIP == 6675) {
@@ -1454,10 +1466,10 @@ void setup() {
     pinMode(PIN_TC_CS_ET, OUTPUT);
     digitalWrite(PIN_TC_CS_ET, HIGH);
   }
-  SPI.begin(PIN_TC_SCK, PIN_TC_MISO, -1, -1);
-  // Pull-up no SO: com o módulo solto a leitura vira 0xFFFF (falha) em vez de 0 °C.
-  // gpio_pullup_en não mexe na matriz de GPIO (pinMode() desligaria o pino do SPI no core 3.x)
-  gpio_pullup_en((gpio_num_t)PIN_TC_MISO);
+  pinMode(PIN_TC_SCK, OUTPUT);
+  digitalWrite(PIN_TC_SCK, LOW);
+  // Pull-up no SO: com o módulo solto a leitura vira 0xFFFF (falha) em vez de 0 °C
+  pinMode(PIN_TC_MISO, INPUT_PULLUP);
 
 #if !HW_POPPER
   esp_timer_create_args_t fireArgs = {};

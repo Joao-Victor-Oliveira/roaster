@@ -356,7 +356,7 @@ Digite sempre com **`http://`**: o ESP32 não tem https.
 
 Enquanto o SSR e o módulo da fan não estão instalados, o firmware pode ser usado só para registrar e
 plotar a temperatura: ligue a pipoqueira pelo botão dela e use **Iniciar / Finalizar torra** normalmente.
-Com `LOGGER_ONLY = 1` (padrão atual em `config.h`):
+Com `LOGGER_ONLY = 1` (o padrão agora é `0`, firmware completo):
 
 - os pinos da fan e do SSR ficam sempre em LOW e o zero-cross é ignorado;
 - a página mostra o selo **só registro** e esconde os quadros Fan, Resistência e o botão de parada;
@@ -466,7 +466,7 @@ Todos os ajustes ficam em `src/config.h`. Os mais usados:
 
 | Constante | Padrão | Descrição |
 |---|---|---|
-| `LOGGER_ONLY` | `1` | Modo só registro: só lê o termopar e plota a torra; fan e resistência sempre desligadas. `0` = firmware completo. |
+| `LOGGER_ONLY` | `0` | Modo só registro: só lê o termopar e plota a torra; fan e resistência sempre desligadas. `0` = firmware completo. |
 | `USE_ET` | `0` | `1` habilita o segundo termopar (ET, ar). |
 | `TC_CHIP` | `6675` | Chip do termopar: `6675` (MAX6675) ou `31855` (MAX31855). Com o chip errado a temperatura sai errada (MAX6675 lido como MAX31855 dá o dobro). |
 | `FAN_MIN_PCT_FOR_HEAT` | `40` | Fan mínima para permitir aquecer. Na placa da pipoqueira o motor é liga/desliga: qualquer fan > 0 (inclusive nos perfis e na rotina) liga o motor. |

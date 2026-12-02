@@ -99,7 +99,7 @@
 //     Use enquanto o SSR e o módulo da fan não estiverem instalados (a pipoqueira é ligada por fora).
 // 0 = firmware completo, com controle da fan e da resistência.
 #ifndef LOGGER_ONLY
-#define LOGGER_ONLY   1
+#define LOGGER_ONLY   0
 #endif
 
 // ================= Rede elétrica / fan (ângulo de fase) =================

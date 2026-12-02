@@ -1082,41 +1082,90 @@ static void handleProfileUse() {
   handleState();
 }
 
+static bool apOn = false;
+static uint32_t wifiLostMs = 0, wifiRetryMs = 0;
+
+static void staBegin() {
+  if (strlen(WIFI_EAP_USER)) {
+#if CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT
+    // WPA2-Enterprise (PEAP/TTLS + MSCHAPv2). Sem certificado da CA: o servidor não é verificado.
+    wpa2_auth_method_t method = strcasecmp(WIFI_EAP_METHOD, "TTLS") == 0 ? WPA2_AUTH_TTLS : WPA2_AUTH_PEAP;
+    const char *identity = strlen(WIFI_EAP_IDENTITY) ? WIFI_EAP_IDENTITY : WIFI_EAP_USER;
+    WiFi.begin(WIFI_SSID, method, identity, WIFI_EAP_USER, WIFI_PASS);
+    Serial.printf("Conectando em %s (enterprise %s, usuário %s)\n", WIFI_SSID,
+                  method == WPA2_AUTH_TTLS ? "TTLS" : "PEAP", WIFI_EAP_USER);
+#else
+    Serial.println("[ERRO] este core do ESP32 não suporta WPA2-Enterprise");
+#endif
+  } else {
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    Serial.printf("Conectando em %s\n", WIFI_SSID);
+  }
+}
+
+static void logStaIp() {
+  Serial.printf("Wi-Fi: http://%s  ou  http://%s.local\n", WiFi.localIP().toString().c_str(), HOSTNAME);
+}
+
+// Sobe a rede própria. A estação fica parada (sem reconexão automática), porque enquanto ela procura
+// a rede o rádio troca de canal e derruba quem está no AP; as novas tentativas ficam com wifiLoop().
+static void startAP() {
+  WiFi.setAutoReconnect(false);
+  if (strlen(WIFI_SSID)) WiFi.disconnect();
+  WiFi.mode(strlen(WIFI_SSID) ? WIFI_AP_STA : WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  apOn = true;
+  wifiRetryMs = millis();
+  Serial.printf("AP \"%s\" (senha %s) -> http://%s\n", AP_SSID, AP_PASS, WiFi.softAPIP().toString().c_str());
+}
+
+static void stopAP() {
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  apOn = false;
+  Serial.println("De volta na rede cadastrada, AP desligado");
+  logStaIp();
+}
+
 static void setupWifi() {
   WiFi.setHostname(HOSTNAME);
   if (strlen(WIFI_SSID)) {
     WiFi.mode(WIFI_STA);
-    if (strlen(WIFI_EAP_USER)) {
-#if CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT
-      // WPA2-Enterprise (PEAP/TTLS + MSCHAPv2). Sem certificado da CA: o servidor não é verificado.
-      wpa2_auth_method_t method = strcasecmp(WIFI_EAP_METHOD, "TTLS") == 0 ? WPA2_AUTH_TTLS : WPA2_AUTH_PEAP;
-      const char *identity = strlen(WIFI_EAP_IDENTITY) ? WIFI_EAP_IDENTITY : WIFI_EAP_USER;
-      WiFi.begin(WIFI_SSID, method, identity, WIFI_EAP_USER, WIFI_PASS);
-      Serial.printf("Conectando em %s (enterprise %s, usuário %s)", WIFI_SSID,
-                    method == WPA2_AUTH_TTLS ? "TTLS" : "PEAP", WIFI_EAP_USER);
-#else
-      Serial.println("[ERRO] este core do ESP32 não suporta WPA2-Enterprise");
-#endif
-    } else {
-      WiFi.begin(WIFI_SSID, WIFI_PASS);
-      Serial.printf("Conectando em %s", WIFI_SSID);
-    }
+    staBegin();
     uint32_t t0 = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) {
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < WIFI_CONNECT_MS) {
       delay(250);
       Serial.print('.');
     }
     Serial.println();
-    if (WiFi.status() == WL_CONNECTED) {
-      Serial.printf("IP: http://%s  ou  http://%s.local\n", WiFi.localIP().toString().c_str(), HOSTNAME);
-      MDNS.begin(HOSTNAME);
-      return;
-    }
-    Serial.println("Falhou, subindo modo AP");
+    if (WiFi.status() == WL_CONNECTED) logStaIp();
+    else Serial.println("Rede cadastrada não encontrada, subindo o AP");
   }
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASS);
-  Serial.printf("AP \"%s\" (senha %s) -> http://%s\n", AP_SSID, AP_PASS, WiFi.softAPIP().toString().c_str());
+  if (WiFi.status() != WL_CONNECTED) startAP();
+  MDNS.begin(HOSTNAME);   // vale na rede cadastrada e no AP
+}
+
+// Chamada a cada volta do loop: sobe o AP se a rede cadastrada sumir e desliga quando ela voltar.
+static void wifiLoop() {
+  if (!strlen(WIFI_SSID)) return;   // só AP
+  uint32_t now = millis();
+  bool connected = WiFi.status() == WL_CONNECTED;
+  if (!apOn) {
+    if (connected) { wifiLostMs = 0; return; }
+    if (!wifiLostMs) { wifiLostMs = now; Serial.println("Wi-Fi caiu, tentando reconectar"); }
+    if (now - wifiLostMs >= WIFI_LOST_MS) startAP();
+    return;
+  }
+  bool apClients = WiFi.softAPgetStationNum() > 0;
+  if (connected) {
+    if (!apClients) { wifiLostMs = 0; stopAP(); }   // quem está no AP não perde a página
+    return;
+  }
+  if (!apClients && now - wifiRetryMs >= WIFI_RETRY_MS) {
+    wifiRetryMs = now;
+    staBegin();
+  }
 }
 
 static void setupStorage() {
@@ -1206,6 +1255,7 @@ void loop() {
   esp_task_wdt_reset();
   controlLoop();
   server.handleClient();
+  wifiLoop();
 
   static uint32_t lastLog = 0;
   if (millis() - lastLog >= 1000) {

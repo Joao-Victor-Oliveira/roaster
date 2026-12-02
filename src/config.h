@@ -4,7 +4,8 @@
 // Os valores reais vêm do arquivo .env (lido por scripts/load_env.py na compilação).
 // Os abaixo são só os padrões usados quando o .env não existe ou não define a variável.
 // WIFI_SSID vazio -> o ESP32 cria a própria rede (modo AP) e a página fica em http://192.168.4.1
-// Preenchido -> tenta conectar na rede; se falhar em 15 s, cai para o modo AP.
+// Preenchido -> tenta conectar na rede; se não conseguir (no boot ou se a rede cair depois),
+// sobe a própria rede (AP) e continua tentando voltar para a rede cadastrada.
 #ifndef WIFI_SSID
 #define WIFI_SSID     ""
 #endif
@@ -31,6 +32,10 @@
 #ifndef HOSTNAME
 #define HOSTNAME      "torrador"       // http://torrador.local (modo estação)
 #endif
+#define WIFI_CONNECT_MS   15000   // no boot: tempo tentando a rede cadastrada antes de subir o AP
+#define WIFI_LOST_MS      30000   // rede caiu depois do boot: tempo sem conexão até subir o AP
+#define WIFI_RETRY_MS     60000   // com o AP no ar: intervalo entre tentativas de voltar para a rede
+                                  // (só tenta quando ninguém está conectado no AP)
 
 // ================= Pinos =================
 #if CONFIG_IDF_TARGET_ESP32S3

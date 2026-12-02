@@ -224,12 +224,23 @@ O monitor serial mostra o endereço logo no boot:
 
 ```
 === Torrador v0.2 ===
-Conectando em MinhaRede........
-IP: http://192.168.15.4  ou  http://torrador.local
+Conectando em MinhaRede
+........
+Wi-Fi: http://192.168.15.4  ou  http://torrador.local
 ```
 
 - **Com Wi-Fi configurado:** abra o IP mostrado (ou `http://torrador.local`) num aparelho **na mesma rede**.
 - **Modo AP:** conecte na rede `Torrador` (senha `torra1234`) e abra `http://192.168.4.1`.
+
+**Se a rede cadastrada não aparecer**, o ESP32 sobe a rede `Torrador` sozinho:
+
+- no boot, depois de 15 s tentando conectar (`WIFI_CONNECT_MS`);
+- se a rede cair depois, após 30 s sem conexão (`WIFI_LOST_MS`). A torra continua normalmente: é só
+  passar o celular para a rede `Torrador` e abrir `http://192.168.4.1`.
+
+Com o AP no ar, ele tenta voltar para a rede cadastrada a cada 1 min (`WIFI_RETRY_MS`), mas **só quando
+ninguém está conectado no AP**, porque durante a tentativa o rádio troca de canal e derrubaria o celular.
+Quando consegue, desliga o AP e volta para o IP de sempre.
 
 Digite sempre com **`http://`**: o ESP32 não tem https.
 

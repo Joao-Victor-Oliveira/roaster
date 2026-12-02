@@ -291,7 +291,8 @@ static void readThermo(Thermo &t) {
 
   if (TC_CHIP == 6675) {
     // MAX6675: D15 = 0, D14..D3 = temperatura (0,25 °C/LSB, 0 a 1023 °C), D2 = termopar aberto, D1 = 0
-    if (v == 0xFFFF || (v & 0x8002)) {
+    // 0x0000 = SO sem nada puxando (módulo solto/sem 3V3): sem pull-up passaria por 0 °C válido
+    if (v == 0 || v == 0xFFFF || (v & 0x8002)) {
       t.fault = 0x80;
     } else if (v & 0x04) {
       t.fault = 0x01;
@@ -805,6 +806,26 @@ static bool coolingRequired() {
   return false;
 }
 
+// Resistência quase no máximo por muito tempo e o BT não sobe: termopar fora do lugar, solto do
+// grão ou leitura travada. Só abaixo de HEAT_CHECK_MAX_BT_C (perto do alvo a subida é lenta mesmo).
+static void checkHeatResponse(uint32_t now) {
+  static uint32_t since = 0;
+  static float btStart = 0;
+  if (faultLatched || heatOutPct < HEAT_CHECK_MIN_PCT || !bt.valid() || bt.c >= HEAT_CHECK_MAX_BT_C) {
+    since = 0;
+    return;
+  }
+  if (!since || bt.c >= btStart + HEAT_CHECK_RISE_C) {
+    since = now | 1;
+    btStart = bt.c;
+  } else if (now - since >= HEAT_CHECK_MS) {
+    char buf[96];
+    snprintf(buf, sizeof buf, "BT não subiu %.0f °C em %lu s com a resistência a %.0f%% - confira o termopar",
+             HEAT_CHECK_RISE_C, (unsigned long)(HEAT_CHECK_MS / 1000), heatOutPct);
+    latchFault(buf);
+  }
+}
+
 // Retorna o motivo que impede o aquecimento (nullptr = liberado).
 // *disarm = true quando o motivo deve desarmar a resistência (usuário precisa religar).
 static const char *heatBlockReason(bool *disarm) {
@@ -813,7 +834,7 @@ static const char *heatBlockReason(bool *disarm) {
   // Usa o pedido do usuário (não o mínimo forçado pelo resfriamento), senão a resistência
   // poderia ligar "pendurada" na fan de resfriamento que some assim que ela liga.
   if (cmd.fanReq < FAN_MIN_PCT_FOR_HEAT || fanOut < FAN_MIN_PCT_FOR_HEAT)
-    return "Fan abaixo do mínimo para aquecer";
+    return HW_POPPER ? "Ligue o motor para aquecer" : "Fan abaixo do mínimo para aquecer";
 #if HW_POPPER
   // Logo depois de ligar o motor o +24V_MOT ainda pode não ter sido lido: só desarma depois da aceleração
   if (!zcOk() && millis() - fanOnSince >= FAN_SPINUP_MS) return "Motor sem 24 V: relé K1, fonte ou fiação";
@@ -896,7 +917,10 @@ static void controlOutputs(uint32_t now) {
     lastPid = now;
   }
 
-  // PWM lento do SSR
+  checkHeatResponse(now);
+  if (faultLatched) heatOutPct = 0;
+
+  // PWM lento do SSR / MOC
   uint32_t pos = now % HEATER_WINDOW_MS;
   setHeater(heatOutPct > 0 && pos < heatOutPct * HEATER_WINDOW_MS / 100.0f);
 }
@@ -1330,7 +1354,11 @@ static void wifiLoop() {
 // =================================================================
 #if OTA_ENABLED
 static bool otaIdle() {
-  return !roasting && !routineActive() && !cmd.heatOn && !heaterPin && fanOut == 0 && !coolingRequired();
+  return !roasting && !routineActive() && !cmd.heatOn && !heaterPin && fanOut == 0 && !coolingRequired()
+#if HW_POPPER
+         && !motorPin   // o K1 só abre MOTOR_OFF_DELAY_MS depois do MOC
+#endif
+      ;
 }
 
 static void setupOta() {
@@ -1355,7 +1383,12 @@ static void setupOta() {
     last = pct;
   });
   ArduinoOTA.onEnd([] { Serial.println("[OTA] concluído, reiniciando"); });
-  ArduinoOTA.onError([](ota_error_t e) { Serial.printf("[OTA] erro %u\n", (unsigned)e); });
+  ArduinoOTA.onError([](ota_error_t e) {
+    // O LittleFS foi desmontado no onStart: reinicia para voltar ao estado normal
+    Serial.printf("[OTA] erro %u, reiniciando\n", (unsigned)e);
+    delay(100);
+    ESP.restart();
+  });
   ArduinoOTA.begin();
   MDNS.enableArduino(3232, true);   // anuncia o serviço OTA (com senha) no mDNS
 }
@@ -1422,6 +1455,9 @@ void setup() {
     digitalWrite(PIN_TC_CS_ET, HIGH);
   }
   SPI.begin(PIN_TC_SCK, PIN_TC_MISO, -1, -1);
+  // Pull-up no SO: com o módulo solto a leitura vira 0xFFFF (falha) em vez de 0 °C.
+  // gpio_pullup_en não mexe na matriz de GPIO (pinMode() desligaria o pino do SPI no core 3.x)
+  gpio_pullup_en((gpio_num_t)PIN_TC_MISO);
 
 #if !HW_POPPER
   esp_timer_create_args_t fireArgs = {};

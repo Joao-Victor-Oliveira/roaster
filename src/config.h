@@ -161,6 +161,10 @@
 #ifndef TC_CHIP
 #define TC_CHIP                6675
 #endif
+#define HEAT_CHECK_MIN_PCT     80      // resistência acima disso...
+#define HEAT_CHECK_MS          120000  // ...por esse tempo...
+#define HEAT_CHECK_RISE_C      5.0f    // ...sem o BT subir isso -> falha (termopar fora do lugar/travado)
+#define HEAT_CHECK_MAX_BT_C    150.0f  // só vale com o BT abaixo disso
 #define REQUIRE_SENSOR_FOR_HEAT 1      // 1 = exige pelo menos um termopar válido para aquecer
 #define TC_FAULT_COUNT         3       // leituras ruins seguidas antes de declarar o termopar com falha
 #define CLIENT_TIMEOUT_MS      10000   // página sem comunicação -> resistência desarma

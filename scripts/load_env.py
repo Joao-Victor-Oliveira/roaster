@@ -19,6 +19,8 @@ else:
             key, value = (s.strip() for s in line.split("=", 1))
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]
+            if key in KEYS and not value:
+                continue   # vazio = padrão do config.h (OTA_PASS/AP_PASS vazios deixariam tudo sem senha)
             if key in KEYS:
                 env.Append(CPPDEFINES=[(key, env.StringifyMacro(value))])
                 if key == "OTA_PASS" and value:

@@ -209,6 +209,11 @@ Outras proteções:
 - **Resfriamento:** depois de aquecer, a fan não desce de 60 % por 30 s, nem enquanto a temperatura estiver
   acima de 60 °C.
 - **Watchdog:** se o firmware travar por 3 s, o ESP32 reinicia e as saídas voltam a desligado.
+- **Termopar solto ou fora do lugar:** leitura zerada do MAX6675 conta como "sem comunicação" (o SO tem
+  pull-up). Com a resistência ≥ 80 % por 2 min e o BT abaixo de 150 °C sem subir 5 °C, trava como falha
+  (`HEAT_CHECK_*`).
+- **O IO0 prova que o K1 fechou, não que o motor gira:** ele mede o +24V_MOT antes do NTC (TH1). Um fio
+  do motor solto passa despercebido; o fusível térmico e o bimetal originais continuam indispensáveis.
 - **Relé do motor colado** (placa da pipoqueira): 24 V no motor por mais de 1 s com o K1 desligado (fora
   dos 5 s em que o motor ainda gira por inércia) trava como falha.
 - **Buzzer** (placa da pipoqueira): 3 bipes a cada aviso da rotina, 6 numa falha.
@@ -477,6 +482,7 @@ Todos os ajustes ficam em `src/config.h`. Os mais usados:
 | `COOLDOWN_TEMP_C` / `COOLDOWN_FAN_PCT` / `COOLDOWN_MIN_MS` | `60` / `60` / `30000` | Resfriamento obrigatório. |
 | `PID_KP` / `PID_KI` / `PID_KD` | `5` / `0.05` / `0` | Ganhos do PID (**ainda não ajustados**). |
 | `RT_*` | — | Padrões e tempos da rotina de torra (pré-aquecimento, RoR, temperatura final, detecção da carga e da virada, limites de espera). |
+| `HEAT_CHECK_*` | `80` / `120000` / `5` / `150` | Falha se a resistência fica ≥ 80 % por 2 min sem o BT subir 5 °C (só com BT < 150 °C). |
 | `HEATER_WINDOW_MS` | `1000` | Janela do PWM lento da resistência (SSR ou MOC3043). |
 | `ZC_DEBOUNCE_US` | `4000` | Filtro do zero-cross. Ajuste se o ZC marcar muito diferente de 120 Hz. |
 | `GATE_PULSE_US` | `200` | Largura do pulso no TRIAC. Aumente se a fan oscilar. |

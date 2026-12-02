@@ -209,8 +209,9 @@ function render(s){S=s;const rtAct=renderRoutine(s);
   $('cooling').classList.toggle('hide',!s.cooling);
   for(const el of document.querySelectorAll('.fanpct'))el.classList.toggle('hide',s.motor);
   for(const el of document.querySelectorAll('.fanmot'))el.classList.toggle('hide',!s.motor);
-  if(s.motor){$('vmot').textContent=s.vmot.toFixed(1);const on=s.fan>0;$('motor').textContent=(on?'Ligado':'Desligado')+(on!=(s.fan_req>0)?' (resfriamento)':'');
-    $('motor').classList.toggle('on',on);$('motor').disabled=profRun||rtAct}
+  if(s.motor){$('vmot').textContent=s.vmot.toFixed(1);const on=s.fan>0,forced=on&&!s.fan_req;
+    $('motor').textContent=(on?'Ligado':'Desligado')+(forced?(s.fault?' (falha)':' (resfriamento)'):'');
+    $('motor').classList.toggle('on',on);$('motor').disabled=profRun||rtAct||forced}
   setIfIdle('power',s.power_req);$('powv').textContent=s.power_req;$('heatout').textContent=s.heat.toFixed(0);
   setIfIdle('sp',s.sp);
   $('heat').textContent=s.heat_on?'Ligada':'Desligada';$('heat').classList.toggle('on',s.heat_on);
@@ -219,7 +220,7 @@ function render(s){S=s;const rtAct=renderRoutine(s);
   $('manual').classList.toggle('hide',s.mode!='manual');$('auto').classList.toggle('hide',s.mode!='auto');$('profmode').classList.toggle('hide',s.mode!='profile');
   $('pactive').textContent=s.prof_name||'nenhum';
   $('ctlinfo').textContent=s.mode=='manual'?'':(s.sp_now!=null?'Alvo agora: '+s.sp_now.toFixed(1)+' °C · ':'')+'saída PID '+s.heat.toFixed(0)+'%'+(s.prof_done?' · perfil terminou':'');
-  $('ssr').textContent=s.ssr?'SSR ON':'SSR off';$('ssr').classList.toggle('hot',s.ssr);
+  $('ssr').textContent=(s.motor?'MOC ':'SSR ')+(s.ssr?'ON':'off');$('ssr').classList.toggle('hot',s.ssr);
   $('block').textContent='🔒 '+s.block;$('block').classList.toggle('hide',!s.block);
   $('fault').textContent='⚠ '+s.fault;$('fault').classList.toggle('hide',!s.fault);$('reset').classList.toggle('hide',!s.fault);
   $('rtime').textContent=s.roasting?fmtT(s.roast_t):(cur.rows.length?fmtT(cur.rows[cur.rows.length-1][0]):'--:--');

@@ -55,8 +55,8 @@ summary{cursor:pointer}
    <label>Temperatura final (°C)<input type="number" id="rc_final" step="1"></label>
    <label>Fim do resfriamento (°C)<input type="number" id="rc_cool" step="1"></label>
    <label>Queda que detecta o café (°C)<input type="number" id="rc_drop" step="1"></label>
-   <label class="nolog">Fan na torra (%)<input type="number" id="rc_fan" step="5"></label>
-   <label class="nolog">Fan no resfriamento (%)<input type="number" id="rc_fan_cool" step="5"></label>
+   <label class="nolog nomotor">Fan na torra (%)<input type="number" id="rc_fan" step="5"></label>
+   <label class="nolog nomotor">Fan no resfriamento (%)<input type="number" id="rc_fan_cool" step="5"></label>
   </div>
   <div class="row"><button id="rtsave">Salvar parâmetros</button><span class="lbl" id="rtmsg"></span></div>
  </details>
@@ -72,9 +72,11 @@ summary{cursor:pointer}
 </div>
 
 <div class="card" id="fancard">
- <div class="row sb"><b>Fan</b><span><span id="fanv">0</span>% <span class="lbl">aplicado <span id="fanout">0</span>% · ZC <span id="zc">0</span> Hz</span></span></div>
- <input type="range" id="fan" min="0" max="100" step="5" value="0">
- <div class="lbl">Mínimo para aquecer: <span id="fanmin">-</span>% <span id="cooling" class="pill hide">resfriando</span> <span id="fanprof" class="pill hide">controlada pelo perfil</span></div>
+ <div class="row sb fanpct"><b>Fan</b><span><span id="fanv">0</span>% <span class="lbl">aplicado <span id="fanout">0</span>% · ZC <span id="zc">0</span> Hz</span></span></div>
+ <input type="range" id="fan" class="fanpct" min="0" max="100" step="5" value="0">
+ <div class="row sb fanmot hide"><b>Motor</b><span class="lbl">24 V no motor: <span id="vmot">-</span> V</span></div>
+ <div class="row fanmot hide" style="margin:10px 0"><button id="motor">Desligado</button></div>
+ <div class="lbl"><span class="fanpct">Mínimo para aquecer: <span id="fanmin">-</span>% </span><span id="cooling" class="pill hide">resfriando</span> <span id="fanprof" class="pill hide">controlada pelo perfil</span></div>
 </div>
 
 <div class="card" id="heatcard">
@@ -143,6 +145,7 @@ async function post(path,params){try{render(await api(path,params))}catch(e){ale
 function slider(id,key,valId){const el=$(id);let t;
   el.oninput=()=>{editing[id]=Date.now();$(valId).textContent=el.value;clearTimeout(t);t=setTimeout(()=>post('/api/cmd',{[key]:el.value}),150)}}
 slider('fan','fan','fanv');slider('power','power','powv');
+$('motor').onclick=()=>post('/api/cmd',{fan:S.fan_req?0:100});
 $('heat').onclick=()=>post('/api/cmd',{heat:S.heat_on?0:1});
 for(const m of['manual','auto','profile'])$('m_'+m).onclick=()=>post('/api/cmd',{mode:m});
 $('spset').onclick=()=>{editing.sp=0;post('/api/cmd',{sp:$('sp').value})};
@@ -178,6 +181,7 @@ const PH={off:'parada',preheat:'pré-aquecendo',ready:'coloque o café',roast:'t
 function renderRoutine(s){const r=s.rt,ph=r.ph,act=ph!='off'&&ph!='done',order=['preheat','ready','roast','cool','done'],ci=order.indexOf(ph);
   if(!rcDirty&&!RC.some(k=>document.activeElement==$('rc_'+k)))for(const k of RC)$('rc_'+k).value=r[k];
   for(const el of document.querySelectorAll('.nolog'))el.classList.toggle('hide',s.logger);
+  for(const el of document.querySelectorAll('.nomotor'))el.classList.toggle('hide',s.logger||s.motor);
   $('rtph').textContent=PH[ph];$('rtph').classList.toggle('hot',act);
   for(const el of $('rtsteps').children){const i=order.indexOf(el.dataset.p);el.className=i==ci?'cur':i<ci?'past':''}
   const bt=s.bt==null?'--':s.bt.toFixed(1),L=s.logger;let tx;
@@ -203,6 +207,10 @@ function render(s){S=s;const rtAct=renderRoutine(s);
   setIfIdle('fan',s.fan_req);$('fan').disabled=profRun||rtAct;$('power').disabled=rtAct;$('fanprof').classList.toggle('hide',!profRun);
   $('fanv').textContent=s.fan_req;$('fanout').textContent=s.fan;$('zc').textContent=s.zc_hz;$('fanmin').textContent=s.fan_min;
   $('cooling').classList.toggle('hide',!s.cooling);
+  for(const el of document.querySelectorAll('.fanpct'))el.classList.toggle('hide',s.motor);
+  for(const el of document.querySelectorAll('.fanmot'))el.classList.toggle('hide',!s.motor);
+  if(s.motor){$('vmot').textContent=s.vmot.toFixed(1);const on=s.fan>0;$('motor').textContent=(on?'Ligado':'Desligado')+(on!=(s.fan_req>0)?' (resfriamento)':'');
+    $('motor').classList.toggle('on',on);$('motor').disabled=profRun||rtAct}
   setIfIdle('power',s.power_req);$('powv').textContent=s.power_req;$('heatout').textContent=s.heat.toFixed(0);
   setIfIdle('sp',s.sp);
   $('heat').textContent=s.heat_on?'Ligada':'Desligada';$('heat').classList.toggle('on',s.heat_on);

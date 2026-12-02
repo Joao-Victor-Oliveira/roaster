@@ -1,0 +1,44 @@
+Estou reabrindo o arquivo da placa que vocês fabricaram para ler de lá os pinos do ESP. O mapa que está no HARDWARE.md está desatualizado.
+
+Os pinos abaixo foram lidos da placa que vocês fabricaram. A tabela de pinos do HARDWARE.md está desatualizada: quase todos os pinos de lá estão trocados.
+
+**Pinos usados do ESP32-C3 SuperMini**
+
+| Pino | Nome na placa | Liga em | O que faz |
+|---|---|---|---|
+| **5V** | +5V | saída do MP1584, J7.4 (VCC do HW-383), buzzer | Alimentação. Entram 5,0 V vindos do MP1584. |
+| **GND** | GND | terra comum | |
+| **3V3** | +3V3 | VCC do HW-550 | O ESP fornece os 3,3 V que alimentam o MAX6675. |
+| **IO0** | VMOT_SENSE | divisor 100 k / 10 k do +24V_MOT, com C5 de 100 nF | **Entrada analógica (ADC).** Lê cerca de 2,2 V quando o relé do motor está fechado e 0 V quando está aberto. Serve para confirmar que o motor está ligado. |
+| **IO1** | K1_IN | J7.2 → IN1 do HW-383 | **Liga e desliga o motor** pelo relé K1. Nesses módulos, normalmente o relé liga com o pino em nível baixo (LOW). |
+| **IO3** | AUX_IN | J7.3 → IN2 do HW-383 | Canal 2 do HW-383, livre como reserva. Também liga em nível baixo. |
+| **IO5** | SCK | SCK do HW-550 | Clock do MAX6675. |
+| **IO6** | TC_CS | CS do HW-550 | Seleção do MAX6675. |
+| **IO7** | MISO | SO do HW-550 | Dado da temperatura. Ler no máximo a cada ~250 ms, que é o tempo de conversão do MAX6675. |
+| **IO10** | MOC_DRV | R9 1 k → base do BC337 Q3 (com R10 10 k para o GND) → MOC_K → LED do MOC3043 | **Liga a resistência.** Em nível alto (HIGH), o MOC dispara o TRIAC. Só funciona com o motor ligado, porque o LED do MOC e o K2 são alimentados pelo +24V_MOT. |
+| **IO20** | BUZ_DRV | R16 1 k → base do BC337 Q4 (com R17 10 k para o GND) → buzzer | Buzzer. Em nível alto (HIGH), ele apita. |
+
+**Pinos livres:** IO4 e IO21. IO2, IO8 e IO9 ficaram sem ligação de propósito, porque interferem no boot do ESP. Além disso, no SuperMini o IO8 é o LED azul da placa.
+
+Pontos para o João, que faz o software:
+
+1. **Ordem para ligar:**
+   - Primeiro o motor (IO1 em LOW).
+   - Depois confirme que o IO0 está lendo mais de ~1 V.
+   - Espere ~100 ms, que é o tempo do K2 fechar.
+   - Só então comece a acionar o MOC no IO10.
+2. **Ordem para desligar:**
+   - Primeiro coloque o IO10 em LOW.
+   - Espere uns 50 ms.
+   - Só então desligue o motor (IO1 em HIGH).
+
+   Assim o K2 sempre abre sem corrente passando.
+3. **Controle da resistência por ciclos inteiros:** o MOC3043 só dispara quando a tensão passa por zero. Por isso, o controle tem que ser por janela de tempo: por exemplo, numa janela de 1 a 2 s, deixar o IO10 em HIGH durante X % dela. PWM rápido não funciona aqui.
+4. **No boot:**
+   - Os resistores de 10 k mantêm o MOC e o buzzer desligados.
+   - No IO1, coloque o pino em HIGH antes de configurá-lo como saída. Assim o motor não dá um pulso ao ligar.
+   - Teste no seu HW-383 se ele liga em nível baixo mesmo. Alguns módulos têm um jumper H/L que inverte isso.
+5. **Serial:** o IO20 é o RX da UART0. Use o serial pela USB nativa: no Arduino, ative "USB CDC On Boot: Enabled".
+6. **MAX6675:** com a biblioteca da Adafruit, o objeto fica `MAX6675 tc(5, 6, 7);`, na ordem SCK, CS, MISO.
+
+Quer que eu atualize a tabela de pinos no HARDWARE.md com isso?

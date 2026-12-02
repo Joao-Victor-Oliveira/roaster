@@ -38,7 +38,23 @@
                                   // (só tenta quando ninguém está conectado no AP)
 
 // ================= Pinos =================
-#if CONFIG_IDF_TARGET_ESP32S3
+#if CONFIG_IDF_TARGET_ESP32C3
+// Placa da pipoqueira (ESP32-C3 SuperMini), mapas em scheme/. Fan = motor DC 24 V original,
+// liga/desliga pelo relé K1 do HW-383. Resistência = MOC3043 (zero-cross) + BTA41, alimentado
+// pelo +24V_MOT: no hardware, sem motor não tem como aquecer.
+// Evitados: IO2, IO8, IO9 (strapping; IO8 é o LED azul). IO20 é o RX da UART0: serial pela USB nativa.
+#define HW_POPPER     1
+#define PIN_TC_SCK    5    // SCK do HW-550 (MAX6675)
+#define PIN_TC_CS_BT  6    // CS  do HW-550
+#define PIN_TC_MISO   7    // SO  do HW-550
+#define PIN_TC_CS_ET  -1   // sem termopar ET nesta placa
+#define PIN_VMOT      0    // ADC: divisor 100k/10k do +24V_MOT (~2,2 V com o K1 fechado)
+#define PIN_MOTOR     1    // IN1 do HW-383 -> relé K1 -> motor
+#define PIN_AUX       3    // IN2 do HW-383 (reserva, mantido desligado)
+#define PIN_HEATER    10   // R9 -> Q3 -> LED do MOC3043 (HIGH = resistência ligada)
+#define PIN_BUZZER    20   // R16 -> Q4 -> buzzer ativo (HIGH = apita)
+#define RELAY_ON_LEVEL LOW // HW-383 aciona com nível baixo (confira o jumper H/L do módulo)
+#elif CONFIG_IDF_TARGET_ESP32S3
 // ESP32-S3 DevKitC-1. Evitados: 0, 3, 45, 46 (strapping), 19/20 (USB), 26-37 (flash/PSRAM)
 #define PIN_TC_SCK    12   // SCK dos dois MAX31855 (barramento compartilhado)
 #define PIN_TC_MISO   13   // SO  dos dois MAX31855
@@ -58,6 +74,17 @@
 #define PIN_FAN_GATE  25   // entrada de disparo do TRIAC (fan)
 #define PIN_HEATER    26   // entrada do SSR da resistência (use pull-down de 10k no hardware!)
 #endif
+#ifndef HW_POPPER
+#define HW_POPPER     0    // 0 = fan com ângulo de fase (zero-cross + TRIAC) e SSR
+#endif
+
+// ================= Motor 24 V (só HW_POPPER) =================
+#define VMOT_DIVIDER       11.0f  // (100k + 10k) / 10k
+#define VMOT_MIN_MV        1000   // no pino do ADC: acima disso o +24V_MOT está presente (motor alimentado)
+#define VMOT_SETTLE_MS     100    // +24V_MOT presente há esse tempo antes de acionar o MOC (K2 fechar)
+#define MOTOR_OFF_DELAY_MS 50     // MOC desligado há esse tempo antes de abrir o K1 (K2 abre sem corrente)
+#define VMOT_STUCK_MS      1000   // +24V_MOT presente com o K1 desligado por esse tempo -> relé colado, trava
+#define VMOT_COAST_MS      5000   // depois de desligar o K1, ignora a tensão do motor girando por inércia
 
 // ================= Modo só registro =================
 // 1 = só lê os termopares e registra/plota a torra. A fan e a resistência ficam SEMPRE desligadas
@@ -76,8 +103,10 @@
 #define FAN_MAX_DELAY_US   7800   // atraso de disparo em 1 %
 #define GATE_PULSE_US      200    // largura do pulso no gate (carga indutiva pede pulso longo)
 
-// ================= Resistência (SSR, controle proporcional no tempo) =================
-#define HEATER_WINDOW_MS   1000   // janela do PWM lento do SSR
+// ================= Resistência (SSR / MOC3043, controle proporcional no tempo) =================
+// O SSR e o MOC3043 só ligam/desligam na passagem por zero: o controle é por janela de tempo
+// (1 s = 120 semiciclos em 60 Hz), nunca PWM rápido.
+#define HEATER_WINDOW_MS   1000   // janela do PWM lento da resistência
 
 // PID (modo automático, controla pelo BT). Unidades: % de potência por °C.
 #define PID_KP   5.0f
@@ -115,15 +144,16 @@
 
 // ================= Travas de segurança =================
 #define FAN_MIN_PCT_FOR_HEAT   40      // fan abaixo disso -> resistência NUNCA liga
+                                       // (HW_POPPER: o motor é liga/desliga; qualquer fan > 0 = motor ligado)
 #define FAN_SPINUP_MS          2000    // fan precisa estar ligada há esse tempo antes de aquecer
 #define BT_MAX_C               250.0f  // sobretemperatura no grão -> desliga e trava
 #define ET_MAX_C               290.0f  // sobretemperatura no ar   -> desliga e trava
-#define USE_ET                 0
+#define USE_ET                 0       // 0 = só o termopar do grão (BT); 1 = BT + ET (não com HW_POPPER)
 // Chip do termopar: 6675 = MAX6675 (módulo atual) ou 31855 = MAX31855. A pinagem é a mesma.
 // Com o chip errado a leitura sai errada (MAX6675 lido como MAX31855 dá o dobro da temperatura).
 #ifndef TC_CHIP
 #define TC_CHIP                6675
-#endif       // 0 = só o termopar do grão (BT); 1 = BT + ET
+#endif
 #define REQUIRE_SENSOR_FOR_HEAT 1      // 1 = exige pelo menos um termopar válido para aquecer
 #define TC_FAULT_COUNT         3       // leituras ruins seguidas antes de declarar o termopar com falha
 #define CLIENT_TIMEOUT_MS      10000   // página sem comunicação -> resistência desarma

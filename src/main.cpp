@@ -1,11 +1,15 @@
-// Torrador de café - firmware v0.2
-// ESP32 + 2x MAX31855 (BT/ET) + SSR (resistência) + módulo de ângulo de fase (fan)
+// Torrador de café - firmware v0.3
+// HW_POPPER (ESP32-C3, placa da pipoqueira): MAX6675 (BT) + motor 24 V pelo relé K1 +
+//   resistência pelo MOC3043/BTA41 (alimentados pelo +24V_MOT) + buzzer. Mapas em scheme/.
+// Outras placas: ESP32/ESP32-S3 + MAX31855/MAX6675 (BT/ET) + SSR + módulo de ângulo de fase (fan).
 //
-// REGRA DE OURO: a resistência só liga com a fan ligada (>= FAN_MIN_PCT_FOR_HEAT),
-// com zero-cross presente e depois do tempo de aceleração. Essa checagem é feita
-// tanto na lógica de controle quanto em setHeater(), o único ponto que escreve no pino do SSR.
+// REGRA DE OURO: a resistência só liga com a fan ligada (>= FAN_MIN_PCT_FOR_HEAT), com a fan
+// confirmada (zero-cross presente, ou +24V_MOT medido no ADC) e depois do tempo de aceleração.
+// Essa checagem é feita tanto na lógica de controle quanto em setHeater(), o único ponto que
+// escreve no pino da resistência.
 
 #include <Arduino.h>
+#include <driver/gpio.h>
 #include <SPI.h>
 #include <WiFi.h>
 #include <WebServer.h>
@@ -29,11 +33,23 @@ struct Thermo {
 Thermo bt{"BT", PIN_TC_CS_BT};
 Thermo et{"ET", PIN_TC_CS_ET};
 
-// ---------------- Fan (ângulo de fase) ----------------
+// ---------------- Fan ----------------
+#if HW_POPPER
+// Motor 24 V liga/desliga pelo relé K1; o +24V_MOT é lido no ADC para confirmar
+static bool motorPin = false;         // K1 acionado
+static uint32_t heaterOffMs = 0;      // quando o MOC foi desligado pela última vez
+static uint32_t motorOffMs = 0;       // quando o K1 foi desligado pela última vez
+static uint32_t motorOnMs = 0;        // quando o K1 foi ligado pela última vez
+static float vmotV = 0;               // tensão do +24V_MOT (V)
+static uint32_t vmotOkSince = 0;      // desde quando o +24V_MOT está presente (0 = ausente)
+static uint32_t vmotStuckSince = 0;   // +24V_MOT presente com o K1 desligado
+#else
+// Ângulo de fase
 static esp_timer_handle_t fireTimer, gateOffTimer;
 static volatile int64_t zcLastUs = 0;
 static volatile uint32_t zcCount = 0;
 static volatile uint32_t fanDelayUs = 0;   // 0 = fan desligada
+#endif
 static float zcHz = 0;
 
 // ---------------- Estado / comandos ----------------
@@ -104,6 +120,95 @@ String roastProfile;
 WebServer server(80);
 
 // =================================================================
+// Buzzer (só HW_POPPER): bipes curtos sem travar o loop
+// =================================================================
+static uint8_t buzzLeft = 0;      // bipes que faltam
+
+static void beep(uint8_t n) {
+  if (!HW_POPPER || n <= buzzLeft) return;
+  buzzLeft = n;
+}
+
+static void buzzerLoop() {
+#ifdef PIN_BUZZER
+  static bool buzzOn = false;
+  static uint32_t buzzMs = 0;
+  uint32_t now = millis();
+  if (buzzOn) {
+    if (now - buzzMs < 150) return;
+    digitalWrite(PIN_BUZZER, LOW);
+    buzzOn = false;
+    buzzMs = now;
+  } else if (buzzLeft && now - buzzMs >= 150) {
+    digitalWrite(PIN_BUZZER, HIGH);
+    buzzOn = true;
+    buzzMs = now;
+    buzzLeft--;
+  }
+#endif
+}
+
+#if HW_POPPER
+// =================================================================
+// Fan = motor 24 V (relé K1). A ordem de ligar/desligar protege o K2:
+// liga: K1 -> +24V_MOT confirmado no ADC há VMOT_SETTLE_MS -> MOC liberado (fanSafeForHeat)
+// desliga: MOC em LOW -> espera MOTOR_OFF_DELAY_MS -> K1 desliga (motorUpdate)
+// =================================================================
+static void writeMotor(bool on) {
+  digitalWrite(PIN_MOTOR, on ? RELAY_ON_LEVEL : !RELAY_ON_LEVEL);
+  if (motorPin && !on) motorOffMs = millis();
+  if (!motorPin && on) motorOnMs = millis();
+  motorPin = on;
+}
+
+static void readVmot() {
+  static uint32_t last = 0;
+  uint32_t now = millis();
+  if (now - last < 20) return;
+  last = now;
+  uint32_t mv = 0;
+  for (int i = 0; i < 4; i++) mv += analogReadMilliVolts(PIN_VMOT);
+  mv /= 4;
+  vmotV = mv * VMOT_DIVIDER / 1000.0f;
+  if (mv >= VMOT_MIN_MV) {
+    if (!vmotOkSince) vmotOkSince = now | 1;
+  } else {
+    vmotOkSince = 0;
+  }
+}
+
+// Equivalente do zero-cross: K1 ligado e +24V_MOT presente há VMOT_SETTLE_MS (tempo do K2 fechar),
+// contado a partir do mais recente entre o K1 ligar e a tensão aparecer (o motor girando por
+// inércia também gera tensão, sem o K2 estar fechado)
+static bool zcOk() {
+  if (!motorPin || !vmotOkSince) return false;
+  uint32_t now = millis();
+  return now - vmotOkSince >= VMOT_SETTLE_MS && now - motorOnMs >= VMOT_SETTLE_MS;
+}
+
+static void setFan(uint8_t pct) {
+  if (LOGGER_ONLY) pct = 0;   // modo só registro: o motor nunca é acionado
+  fanOut = pct ? 100 : 0;     // motor só liga/desliga; o pino é escrito em motorUpdate()
+  if (fanOut >= FAN_MIN_PCT_FOR_HEAT) {
+    if (!fanOnSince) fanOnSince = millis() | 1;
+  } else {
+    fanOnSince = 0;
+  }
+}
+
+static void setHeater(bool on);
+
+static void motorUpdate() {
+  bool want = fanOut > 0;
+  if (want && !motorPin) {
+    writeMotor(true);
+  } else if (!want && motorPin) {
+    setHeater(false);   // já estaria desligado (fanSafeForHeat), mas garante a ordem
+    if (millis() - heaterOffMs >= MOTOR_OFF_DELAY_MS) writeMotor(false);
+  }
+}
+#else
+// =================================================================
 // Fan: ISR de zero-cross agenda o disparo do TRIAC com esp_timer
 // =================================================================
 static void onGateOff(void *) { digitalWrite(PIN_FAN_GATE, LOW); }
@@ -141,18 +246,27 @@ static void setFan(uint8_t pct) {
     fanOnSince = 0;
   }
 }
+#endif
 
 // =================================================================
-// Resistência: único ponto de escrita no SSR, com a trava final
+// Resistência: único ponto de escrita no SSR / MOC, com a trava final
 // =================================================================
 static bool fanSafeForHeat() {
-  return fanOut >= FAN_MIN_PCT_FOR_HEAT && fanDelayUs != 0 && zcOk() && !faultLatched;
+#if HW_POPPER
+  bool fanRunning = motorPin;
+#else
+  bool fanRunning = fanDelayUs != 0;
+#endif
+  return fanOut >= FAN_MIN_PCT_FOR_HEAT && fanRunning && zcOk() && !faultLatched;
 }
 
 static void setHeater(bool on) {
   if (on && !fanSafeForHeat()) on = false;   // trava redundante: NUNCA aquece sem fan
   if (LOGGER_ONLY) on = false;               // modo só registro: a resistência nunca é acionada
   digitalWrite(PIN_HEATER, on ? HIGH : LOW);
+#if HW_POPPER
+  if (heaterPin && !on) heaterOffMs = millis();
+#endif
   heaterPin = on;
   if (on) {
     heaterLastOnMs = millis();
@@ -435,6 +549,7 @@ static String routineProfileName() {
 static void rtAlert(const String &msg) {
   rt.alert = msg;
   rt.alertId++;
+  beep(3);
   Serial.printf("[ROTINA] %s\n", msg.c_str());
 }
 
@@ -476,7 +591,7 @@ static const char *routineStart() {
   if (!bt.valid()) return "Termopar BT sem leitura";
   if (!LOGGER_ONLY) {
     if (faultLatched) return "Falha travada - veja o aviso";
-    if (!zcOk()) return "Sem zero-cross: módulo da fan sem rede/sinal";
+    if (!HW_POPPER && !zcOk()) return "Sem zero-cross: módulo da fan sem rede/sinal";
   }
   cmd.mode = MODE_ROUTINE;
   cmd.fanReq = rcfg.fan;
@@ -648,6 +763,14 @@ static void loadRoutineCfg() {
 // =================================================================
 // Lógica de segurança e controle
 // =================================================================
+static void latchFault(const char *msg) {
+  faultLatched = true;
+  faultMsg = msg;
+  cmd.heatOn = false;
+  beep(6);
+  Serial.printf("[FALHA] %s\n", msg);
+}
+
 static void checkOverTemp() {
   if (faultLatched) return;
   char buf[80];
@@ -658,11 +781,19 @@ static void checkOverTemp() {
   } else {
     return;
   }
-  faultLatched = true;
-  faultMsg = buf;
-  cmd.heatOn = false;
-  Serial.printf("[FALHA] %s\n", buf);
+  latchFault(buf);
 }
+
+#if HW_POPPER
+// +24V_MOT presente com o K1 desligado: relé colado ou fiação errada. O K2 e o MOC ficariam
+// alimentados sem o firmware pedir, então trava (a resistência continua só no comando do IO10).
+static void checkStuckRelay() {
+  if (faultLatched || motorPin || !vmotOkSince) { vmotStuckSince = 0; return; }
+  if (millis() - motorOffMs < VMOT_COAST_MS) return;   // motor ainda girando por inércia gera tensão
+  if (!vmotStuckSince) vmotStuckSince = millis() | 1;
+  else if (millis() - vmotStuckSince >= VMOT_STUCK_MS) latchFault("24 V no motor com o relé K1 desligado (relé colado?)");
+}
+#endif
 
 static bool coolingRequired() {
   if (heaterEverOn && millis() - heaterLastOnMs < COOLDOWN_MIN_MS) return true;
@@ -680,7 +811,12 @@ static const char *heatBlockReason(bool *disarm) {
   // poderia ligar "pendurada" na fan de resfriamento que some assim que ela liga.
   if (cmd.fanReq < FAN_MIN_PCT_FOR_HEAT || fanOut < FAN_MIN_PCT_FOR_HEAT)
     return "Fan abaixo do mínimo para aquecer";
+#if HW_POPPER
+  // Logo depois de ligar o motor o +24V_MOT ainda pode não ter sido lido: só desarma depois da aceleração
+  if (!zcOk() && millis() - fanOnSince >= FAN_SPINUP_MS) return "Motor sem 24 V: relé K1, fonte ou fiação";
+#else
   if (!zcOk()) return "Sem zero-cross: módulo da fan sem rede/sinal";
+#endif
   if (REQUIRE_SENSOR_FOR_HEAT && !bt.valid() && !et.valid()) return "Nenhum termopar válido";
   if (cmd.mode != MODE_MANUAL && !bt.valid()) return "Controle por temperatura precisa do BT";
   if (cmd.mode == MODE_PROFILE) {
@@ -691,7 +827,7 @@ static const char *heatBlockReason(bool *disarm) {
   if (cmd.mode == MODE_ROUTINE && !routineHeating()) return "Inicie a rotina de torra";
   if (millis() - lastClientMs > (routineActive() ? RT_CLIENT_TIMEOUT_MS : CLIENT_TIMEOUT_MS)) return "Página sem comunicação";
   *disarm = false;
-  if (millis() - fanOnSince < FAN_SPINUP_MS) return "Aguardando a fan acelerar";
+  if (millis() - fanOnSince < FAN_SPINUP_MS || !zcOk()) return "Aguardando a fan acelerar";
   return nullptr;
 }
 
@@ -728,7 +864,12 @@ static void controlOutputs(uint32_t now) {
   uint8_t fan = cmd.fanReq;
   if (faultLatched) fan = 100;
   else if (coolingRequired() && fan < COOLDOWN_FAN_PCT) fan = COOLDOWN_FAN_PCT;
+  if (HW_POPPER && fan) fan = 100;   // motor só liga/desliga
   if (fan != fanOut) setFan(fan);
+
+#if HW_POPPER
+  checkStuckRelay();
+#endif
 
   // Travas
   bool disarm;
@@ -769,6 +910,9 @@ static void controlLoop() {
     checkOverTemp();
   }
 
+#if HW_POPPER
+  readVmot();
+#else
   // Frequência do zero-cross (deve dar ~120 Hz em 60 Hz)
   static uint32_t lastHz = 0, lastZc = 0;
   if (now - lastHz >= 1000) {
@@ -777,6 +921,7 @@ static void controlLoop() {
     lastZc = c;
     lastHz = now;
   }
+#endif
 
   if (roasting && roastSeconds() >= ROAST_MAX_S) stopRoast("tempo máximo atingido");
   routineStep(now);
@@ -792,6 +937,10 @@ static void controlLoop() {
   } else {
     controlOutputs(now);
   }
+#if HW_POPPER
+  motorUpdate();   // depois das saídas: o K1 só abre MOTOR_OFF_DELAY_MS depois do MOC desligar
+#endif
+  buzzerLoop();
 
   if (roasting && now - roastLastLogMs >= 1000) {
     roastLastLogMs += 1000;
@@ -825,6 +974,10 @@ static void handleState() {
   s += ",\"fan_req\":" + String(cmd.fanReq);
   s += ",\"fan\":" + String(fanOut);
   s += ",\"zc_hz\":" + String(zcHz, 1);
+  s += ",\"motor\":" + String(HW_POPPER ? "true" : "false");   // fan liga/desliga (motor 24 V)
+#if HW_POPPER
+  s += ",\"vmot\":" + String(vmotV, 1);
+#endif
   s += ",\"heat_on\":" + String(cmd.heatOn ? "true" : "false");
   s += ",\"mode\":\"" + String(modeName(cmd.mode)) + "\"";
   s += ",\"power_req\":" + String(cmd.powerReq);
@@ -1189,23 +1342,39 @@ static void setupStorage() {
 
 // =================================================================
 void setup() {
-  // Saídas de potência em LOW antes de qualquer outra coisa
+  // Saídas de potência desligadas antes de qualquer outra coisa
   pinMode(PIN_HEATER, OUTPUT);
   digitalWrite(PIN_HEATER, LOW);
+#if HW_POPPER
+  // Relés do HW-383 ligam em LOW: o nível de "desligado" vai para o registrador antes do pino
+  // virar saída, senão o motor dá um pulso no boot
+  for (int pin : {PIN_MOTOR, PIN_AUX}) {
+    gpio_set_level((gpio_num_t)pin, !RELAY_ON_LEVEL);
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, !RELAY_ON_LEVEL);
+  }
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
+  analogSetPinAttenuation(PIN_VMOT, ADC_11db);
+#else
   pinMode(PIN_FAN_GATE, OUTPUT);
   digitalWrite(PIN_FAN_GATE, LOW);
+#endif
 
   Serial.begin(115200);
   delay(200);
-  Serial.println("\n=== Torrador v0.2 ===");
+  Serial.println("\n=== Torrador v0.3 ===");
   if (LOGGER_ONLY) Serial.println("MODO SÓ REGISTRO (LOGGER_ONLY): fan e resistência desativadas");
 
   pinMode(PIN_TC_CS_BT, OUTPUT);
   digitalWrite(PIN_TC_CS_BT, HIGH);
-  pinMode(PIN_TC_CS_ET, OUTPUT);
-  digitalWrite(PIN_TC_CS_ET, HIGH);
+  if (PIN_TC_CS_ET >= 0) {
+    pinMode(PIN_TC_CS_ET, OUTPUT);
+    digitalWrite(PIN_TC_CS_ET, HIGH);
+  }
   SPI.begin(PIN_TC_SCK, PIN_TC_MISO, -1, -1);
 
+#if !HW_POPPER
   esp_timer_create_args_t fireArgs = {};
   fireArgs.callback = onFire;
   fireArgs.name = "fan_fire";
@@ -1217,6 +1386,7 @@ void setup() {
 
   pinMode(PIN_ZC, INPUT_PULLUP);
   if (!LOGGER_ONLY) attachInterrupt(digitalPinToInterrupt(PIN_ZC), onZeroCross, RISING);
+#endif
 
   setupStorage();
   setupWifi();
@@ -1265,8 +1435,13 @@ void loop() {
     if (!bt.valid()) Serial.printf("(BT: %s, bruto 0x%08lX)  ", thermoFaultStr(bt), (unsigned long)bt.raw);
     if (routineActive()) Serial.printf("[%s alvo %.1f] ", phaseName(rt.ph), rt.sp);
     if (LOGGER_ONLY) Serial.println(roasting ? "[torra]" : "");
+#if HW_POPPER
+    else Serial.printf("motor %s  VMOT %4.1f V  heat %5.1f%%  %s%s\n", motorPin ? "ON " : "off", vmotV,
+                       heatOutPct, roasting ? "[torra] " : "", blockMsg ? blockMsg : "");
+#else
     else Serial.printf("fan %3u%%  ZC %5.1f Hz  heat %5.1f%%  %s%s\n",
                        fanOut, zcHz, heatOutPct, roasting ? "[torra] " : "", blockMsg ? blockMsg : "");
+#endif
   }
   delay(1);
 }

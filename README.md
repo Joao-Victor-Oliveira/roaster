@@ -1,8 +1,11 @@
 # Torrador de café: firmware do ESP32
 
-Firmware para controlar uma **pipoqueira modificada usada como torrador de café**. Um ESP32 controla a
-fan (por ângulo de fase) e a resistência (por SSR), lê a temperatura do grão por termopar e serve uma
-página web pelo Wi-Fi para operar o torrador pelo celular ou pelo computador.
+Firmware para controlar uma **pipoqueira modificada usada como torrador de café**. Um ESP32 liga o motor
+da pipoqueira, controla a resistência, lê a temperatura do grão por termopar e serve uma página web pelo
+Wi-Fi para operar o torrador pelo celular ou pelo computador.
+
+A montagem atual é a **placa da pipoqueira com ESP32-C3 SuperMini** ([abaixo](#placa-da-pipoqueira-esp32-c3-supermini)).
+O firmware continua suportando a montagem antiga (ESP32 / ESP32-S3 com SSR e módulo de ângulo de fase).
 
 
 > Leia a seção [Segurança](#segurança) antes de ligar na tomada.
@@ -27,9 +30,35 @@ página web pelo Wi-Fi para operar o torrador pelo celular ou pelo computador.
 
 ## Hardware
 
+### Placa da pipoqueira (ESP32-C3 SuperMini)
+
+São duas placas, com os mapas de montagem e de conferência em [`scheme/`](scheme):
+
+| Arquivo | Conteúdo |
+|---|---|
+| [`ligacoes.jpeg`](scheme/ligacoes.jpeg) | O que liga em quê fora das placas (plugue, fonte, caixa, pipoqueira, HW-383). |
+| [`pipoqueira-montagem.jpeg`](scheme/pipoqueira-montagem.jpeg) / [`pipoqueira-conferencia.jpeg`](scheme/pipoqueira-conferencia.jpeg) | Placa da pipoqueira (baixa tensão): componentes e pontos para conferir com o multímetro. |
+| [`caixa-montagem.jpeg`](scheme/caixa-montagem.jpeg) / [`caixa-conferencia.jpeg`](scheme/caixa-conferencia.jpeg) | Placa da caixa (SELV + rede 127 V): componentes e pontos de conferência. |
+
 | Item | Função |
 |---|---|
-| ESP32-S3 DevKitC-1 | Controle e servidor web. **É a placa atual do projeto.** O ESP32 clássico (WROOM-32) também é suportado (veja a pinagem). |
+| ESP32-C3 SuperMini (U4) | Controle e servidor web. Alimentado em 5 V pelo MP1584. |
+| HW-550 (MAX6675) + termopar K | Temperatura do grão (BT). Alimentado pelo 3V3 do ESP. |
+| HW-383 (relé de 2 canais) | **K1** liga o **motor 24 V** original (fan só liga/desliga). O canal 2 fica de reserva. |
+| Fonte S-50-24 + MP1584 | 24 V para o motor e os relés; o MP1584 baixa para 5 V. |
+| MOC3043 + BTA41 + K2 (placa da caixa) | Liga a **resistência de 1200 W**. O MOC3043 dispara na passagem por zero. |
+| Buzzer ativo (BZ1) | Avisos da rotina e falhas. |
+
+**Intertravamento no hardware:** o LED do MOC3043 e a bobina do K2 (que fecha a fase da resistência) são
+alimentados pelo **+24V_MOT**, que só existe com o K1 fechado. Sem o motor, a resistência não tem como ligar,
+mesmo que o firmware erre. O +24V_MOT também volta para o ESP por um divisor (IO0) para o firmware confirmar
+que o motor está alimentado.
+
+### Montagem antiga (ESP32 / ESP32-S3)
+
+| Item | Função |
+|---|---|
+| ESP32-S3 DevKitC-1 | Controle e servidor web. O ESP32 clássico (WROOM-32) também é suportado (veja a pinagem). |
 | MAX6675 ou MAX31855 (×1 por enquanto, até 2) | Leitura do termopar tipo K. O módulo atual é um **MAX6675** (escolha o chip em `TC_CHIP`). **BT** = grão (instalado), **ET** = ar (opcional, futuro). |
 | Termopar tipo K | Sonda de temperatura. |
 | SSR (relé de estado sólido) | Liga e desliga a **resistência**. Use um SSR com chaveamento em zero-cross (o comum para cargas resistivas). |
@@ -41,6 +70,36 @@ página web pelo Wi-Fi para operar o torrador pelo celular ou pelo computador.
 ## Pinagem
 
 O firmware escolhe a pinagem sozinho conforme a placa para a qual foi compilado (`src/config.h`).
+
+### Placa da pipoqueira (ESP32-C3 SuperMini)
+
+| Pino | Sinal | Liga em | O que faz |
+|---|---|---|---|
+| 5V | +5V | saída do MP1584, VCC do HW-383, buzzer | Alimentação (5,0 V do MP1584). |
+| 3V3 | +3V3 | VCC do HW-550 | Alimenta o MAX6675. |
+| **IO0** | VMOT_SENSE | divisor 100k/10k do +24V_MOT (C5 100 nF) | ADC: ~2,2 V com o K1 fechado, 0 V aberto. Confirma que o motor está alimentado. |
+| **IO1** | K1_IN | IN1 do HW-383 | Motor. **LOW = ligado.** |
+| **IO3** | AUX_IN | IN2 do HW-383 | Reserva, mantido desligado (HIGH). |
+| **IO5** | SCK | SCK do HW-550 | Clock do MAX6675. |
+| **IO6** | TC_CS | CS do HW-550 | Seleção do MAX6675. |
+| **IO7** | MISO | SO do HW-550 | Dado do MAX6675. |
+| **IO10** | MOC_DRV | R9 → Q3 → LED do MOC3043 | Resistência. **HIGH = ligada** (R10 10k segura em LOW no boot). |
+| **IO20** | BUZ_DRV | R16 → Q4 → buzzer | **HIGH = apita.** É o RX da UART0, por isso o serial vai pela USB nativa. |
+
+Livres: IO4 e IO21. IO2, IO8 e IO9 ficaram sem ligação de propósito (strapping; IO8 é o LED azul).
+
+O HW-383 está configurado como **ativo em nível baixo** (`RELAY_ON_LEVEL`). Se o seu módulo tiver o jumper
+H/L na outra posição, troque para `HIGH` em `config.h`. No boot o nível de desligado é escrito antes do pino
+virar saída, para o motor não dar um pulso.
+
+**Ordem de ligar e desligar** (protege o K2, que nunca abre nem fecha com corrente):
+
+1. Liga: K1 (IO1 em LOW) → +24V_MOT medido no IO0 há 100 ms (`VMOT_SETTLE_MS`, tempo do K2 fechar) e
+   motor ligado há 2 s (`FAN_SPINUP_MS`) → só então o MOC (IO10) pode ser acionado.
+2. Desliga: MOC em LOW → espera 50 ms (`MOTOR_OFF_DELAY_MS`) → K1 abre.
+
+A resistência é controlada por janela de tempo (1 s, `HEATER_WINDOW_MS`): o MOC3043 só liga e desliga na
+passagem por zero, então PWM rápido não funciona.
 
 ### ESP32 DevKit (WROOM-32)
 
@@ -65,7 +124,7 @@ O firmware escolhe a pinagem sozinho conforme a placa para a qual foi compilado 
 | 34 a 39 | Só entrada e sem pull-up interno. |
 | 1, 3 | Serial USB (gravação e monitor). |
 
-### ESP32-S3 DevKitC-1: placa atual
+### ESP32-S3 DevKitC-1 (montagem antiga)
 
 É o ambiente padrão (`esp32-s3-devkitc-1`). Para o ESP32 clássico, selecione `env:esp32dev` no PlatformIO.
 
@@ -82,6 +141,10 @@ O firmware escolhe a pinagem sozinho conforme a placa para a qual foi compilado 
 ---
 
 ## Ligações
+
+Para a placa da pipoqueira, veja [`scheme/ligacoes.jpeg`](scheme/ligacoes.jpeg) e os mapas de conferência
+(eles trazem o roteiro de teste com o multímetro, sem e com peças, e o primeiro teste com lâmpada).
+O diagrama abaixo é da montagem antiga.
 
 ```
                  ESP32 DevKit
@@ -126,8 +189,8 @@ O firmware só deixa a resistência ligar se **todas** as condições abaixo for
 
 | Condição | Padrão |
 |---|---|
-| Fan pedida e aplicada ≥ mínimo | 40 % |
-| Sinal de zero-cross chegando | ~120 Hz |
+| Fan pedida e aplicada ≥ mínimo (placa da pipoqueira: motor ligado) | 40 % |
+| Sinal de zero-cross chegando (placa da pipoqueira: 24 V no motor medidos no IO0) | ~120 Hz / > 1 V no pino |
 | Fan ligada há pelo menos | 2 s |
 | Pelo menos um termopar válido | — |
 | Sem falha travada (sobretemperatura) | — |
@@ -146,10 +209,15 @@ Outras proteções:
 - **Resfriamento:** depois de aquecer, a fan não desce de 60 % por 30 s, nem enquanto a temperatura estiver
   acima de 60 °C.
 - **Watchdog:** se o firmware travar por 3 s, o ESP32 reinicia e as saídas voltam a desligado.
+- **Relé do motor colado** (placa da pipoqueira): 24 V no motor por mais de 1 s com o K1 desligado (fora
+  dos 5 s em que o motor ainda gira por inércia) trava como falha.
+- **Buzzer** (placa da pipoqueira): 3 bipes a cada aviso da rotina, 6 numa falha.
 
-O software **não substitui** proteções físicas. Mantenha o **fusível térmico original** da pipoqueira e
-considere um intertravamento elétrico, por exemplo alimentar o SSR da resistência através do circuito da
-fan. O zero-cross prova que o módulo da fan tem rede, mas não que o motor está girando.
+O software **não substitui** proteções físicas. Mantenha o **fusível térmico original** da pipoqueira.
+Na placa da pipoqueira o intertravamento elétrico já existe (MOC e K2 alimentados pelo +24V_MOT). Na
+montagem antiga, considere alimentar o SSR da resistência através do circuito da fan: o zero-cross prova
+que o módulo da fan tem rede, mas não que o motor está girando. Nas duas, os 24 V / zero-cross provam que
+o motor está alimentado, não que está girando.
 
 Nos primeiros testes, troque a resistência por uma **lâmpada incandescente** para ver o SSR funcionando sem risco.
 
@@ -205,14 +273,14 @@ da compilação, então depois de mudá-lo é só gravar de novo.
 ### 3. Gravar
 
 1. Conecte o ESP32 no USB.
-2. Na barra inferior do VS Code, confira se o ambiente é **`env:esp32-s3-devkitc-1`** (ou `env:esp32dev` se a placa for o ESP32 clássico).
+2. Na barra inferior do VS Code, confira se o ambiente é **`env:esp32-c3-supermini`** (o padrão). Para a montagem antiga: `env:esp32-s3-devkitc-1` ou `env:esp32dev`.
 3. Clique em **→ Upload**.
 4. Clique em **🔌 Serial Monitor** (115200) para ver o IP e o log.
 
 Pela linha de comando:
 
 ```bash
-pio run -e esp32-s3-devkitc-1 -t upload
+pio run -e esp32-c3-supermini -t upload
 pio device monitor
 ```
 
@@ -223,7 +291,7 @@ pio device monitor
 O monitor serial mostra o endereço logo no boot:
 
 ```
-=== Torrador v0.2 ===
+=== Torrador v0.3 ===
 Conectando em MinhaRede
 ........
 Wi-Fi: http://192.168.15.4  ou  http://torrador.local
@@ -255,7 +323,7 @@ Digite sempre com **`http://`**: o ESP32 não tem https.
 | **Rotina de torra** | Torra automática do pré-aquecimento até o café pronto (veja abaixo). |
 | **RoR** | *Rate of rise* do BT em °C/min, embaixo da temperatura e no gráfico (curva verde, eixo direito). A janela do cálculo (1, 15 ou 30 s) é escolhida acima do gráfico: 1 s é a diferença entre as duas últimas leituras, bem ruidosa. |
 | **Gráfico** | Aba **Torra**: torra atual (BT, alvo, potência da resistência) com a última torra e o perfil por cima. Aba **Ao vivo**: últimos 10 min. |
-| **Fan** | Velocidade da fan e frequência do zero-cross (deve marcar cerca de 120 Hz). |
+| **Fan** / **Motor** | Montagem antiga: velocidade da fan e frequência do zero-cross (cerca de 120 Hz). Placa da pipoqueira: botão liga/desliga do motor e a tensão medida no motor (cerca de 24 V ligado). |
 | **Resistência** | Liga/desliga e modo de controle. O aviso amarelo 🔒 diz qual trava está impedindo o aquecimento. |
 | **Perfis** | Criar, editar, salvar, excluir e ativar perfis. |
 | **Última torra salva** | Resumo e download em CSV. |
@@ -378,7 +446,11 @@ Todos os ajustes ficam em `src/config.h`. Os mais usados:
 | `LOGGER_ONLY` | `1` | Modo só registro: só lê o termopar e plota a torra; fan e resistência sempre desligadas. `0` = firmware completo. |
 | `USE_ET` | `0` | `1` habilita o segundo termopar (ET, ar). |
 | `TC_CHIP` | `6675` | Chip do termopar: `6675` (MAX6675) ou `31855` (MAX31855). Com o chip errado a temperatura sai errada (MAX6675 lido como MAX31855 dá o dobro). |
-| `FAN_MIN_PCT_FOR_HEAT` | `40` | Fan mínima para permitir aquecer. |
+| `FAN_MIN_PCT_FOR_HEAT` | `40` | Fan mínima para permitir aquecer. Na placa da pipoqueira o motor é liga/desliga: qualquer fan > 0 (inclusive nos perfis e na rotina) liga o motor. |
+| `RELAY_ON_LEVEL` | `LOW` | Nível que aciona os relés do HW-383 (placa da pipoqueira). |
+| `VMOT_MIN_MV` / `VMOT_SETTLE_MS` | `1000` / `100` | 24 V no motor: tensão mínima no pino do IO0 e tempo presente antes de liberar o MOC. |
+| `MOTOR_OFF_DELAY_MS` | `50` | Tempo entre desligar o MOC e abrir o K1. |
+| `VMOT_STUCK_MS` / `VMOT_COAST_MS` | `1000` / `5000` | Detecção de relé colado e tempo ignorado enquanto o motor gira por inércia. |
 | `FAN_SPINUP_MS` | `2000` | Tempo de aceleração da fan antes de aquecer. |
 | `BT_MAX_C` / `ET_MAX_C` | `250` / `290` | Limites de sobretemperatura. |
 | `REQUIRE_SENSOR_FOR_HEAT` | `1` | `0` permite aquecer sem termopar (**só para teste, com lâmpada**). |
@@ -387,7 +459,7 @@ Todos os ajustes ficam em `src/config.h`. Os mais usados:
 | `COOLDOWN_TEMP_C` / `COOLDOWN_FAN_PCT` / `COOLDOWN_MIN_MS` | `60` / `60` / `30000` | Resfriamento obrigatório. |
 | `PID_KP` / `PID_KI` / `PID_KD` | `5` / `0.05` / `0` | Ganhos do PID (**ainda não ajustados**). |
 | `RT_*` | — | Padrões e tempos da rotina de torra (pré-aquecimento, RoR, temperatura final, detecção da carga e da virada, limites de espera). |
-| `HEATER_WINDOW_MS` | `1000` | Janela do PWM lento do SSR. |
+| `HEATER_WINDOW_MS` | `1000` | Janela do PWM lento da resistência (SSR ou MOC3043). |
 | `ZC_DEBOUNCE_US` | `4000` | Filtro do zero-cross. Ajuste se o ZC marcar muito diferente de 120 Hz. |
 | `GATE_PULSE_US` | `200` | Largura do pulso no TRIAC. Aumente se a fan oscilar. |
 | `FAN_MIN_DELAY_US` / `FAN_MAX_DELAY_US` | `300` / `7800` | Atraso de disparo em 100 % e em 1 %. |
@@ -400,7 +472,7 @@ A página usa esta API, que também serve para scripts ou outros clientes. Os `P
 
 | Método | Rota | Parâmetros | Descrição |
 |---|---|---|---|
-| GET | `/api/state` | — | Estado completo (JSON). |
+| GET | `/api/state` | — | Estado completo (JSON). Na placa da pipoqueira: `motor: true` e `vmot` (tensão do motor em V). |
 | POST | `/api/cmd` | `fan`, `heat` (0/1), `mode` (`manual`/`auto`/`profile`), `power`, `sp` | Comandos. Todos opcionais. |
 | POST | `/api/stop` | — | Desliga a resistência. |
 | POST | `/api/reset` | — | Limpa a falha de sobretemperatura. |
@@ -433,6 +505,9 @@ curl -X POST http://torrador.local/api/cmd -d fan=60
 | Página carregando para sempre | Use o endereço mostrado no monitor serial, com `http://`, e com o aparelho na mesma rede. O `192.168.4.1` só vale no modo AP. |
 | Termopar "sem comunicação" | Confira as ligações de SCK/SO/CS, o VCC em 3,3 V e o GND. |
 | Termopar "aberto" | O termopar está desconectado do MAX31855. |
+| "Motor sem 24 V" | O K1 fechou mas o IO0 não viu tensão: confira o relé, a fonte, o J8 e o divisor R14/R15. Se o motor nem tenta ligar, confira o jumper H/L do HW-383 (`RELAY_ON_LEVEL`). |
+| "Relé colado" | Tem 24 V no motor com o K1 desligado. Confira o K1 e se o NA está mesmo no J8.2. |
+| Serial mudo na SuperMini | O serial é pela USB nativa (`ARDUINO_USB_CDC_ON_BOOT`). Desconecte e reconecte o USB depois de gravar. |
 | ZC em 0 Hz / "Sem zero-cross" | O módulo da fan está sem rede ou o pino Z-C não está no GPIO 27. Sem isso a resistência não liga (é proposital). |
 | Fan oscilando | Ajuste `GATE_PULSE_US` (aumentar) e `ZC_DEBOUNCE_US`. |
 | Resistência desarma sozinha | Leia o aviso 🔒 na página ou o log serial (`[TRAVA] ...`). |
@@ -444,6 +519,7 @@ curl -X POST http://torrador.local/api/cmd -d fan=60
 
 ```
 ├── platformio.ini       # placas, partição da flash e script do .env
+├── scheme/              # mapas da placa da pipoqueira e da caixa, ligações, pinos (info.txt)
 ├── .env.example         # modelo de configuração do Wi-Fi (copie para .env)
 ├── scripts/
 │   └── load_env.py      # lê o .env e passa para o firmware como #define
@@ -455,6 +531,7 @@ curl -X POST http://torrador.local/api/cmd -d fan=60
 
 Detalhes de implementação:
 
-- **Fan:** a interrupção do zero-cross agenda, via `esp_timer`, o disparo do TRIAC com atraso proporcional à velocidade.
-- **Resistência:** PWM lento (janela de 1 s) no SSR.
+- **Motor (placa da pipoqueira):** liga/desliga pelo K1; o IO0 confirma os 24 V e `motorUpdate()` garante a ordem MOC → K1 ao desligar.
+- **Fan (montagem antiga):** a interrupção do zero-cross agenda, via `esp_timer`, o disparo do TRIAC com atraso proporcional à velocidade.
+- **Resistência:** PWM lento (janela de 1 s) no SSR ou no MOC3043.
 - **Armazenamento:** perfis e última torra ficam no LittleFS (partição `huge_app`: 3 MB de programa e ~900 KB de arquivos, sem OTA).

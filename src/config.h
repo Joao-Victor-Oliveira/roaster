@@ -43,6 +43,20 @@
 #define WIFI_LOST_MS      30000   // rede caiu depois do boot: tempo sem conexão até subir o AP
 #define WIFI_RETRY_MS     60000   // com o AP no ar: intervalo entre tentativas de voltar para a rede
                                   // (só tenta quando ninguém está conectado no AP)
+// Potência do rádio (0 = padrão do ESP32, 19,5 dBm). Testado nesta placa (SuperMini, rede própria):
+// 8,5 dBm -> a autenticação falhava a poucos metros; 19,5 dBm -> a rede caiu no meio de um aquecimento;
+// 15 dBm -> 0 falhas em ~550 requisições (motor + resistência a 100%, 4 min).
+#ifndef WIFI_TX_POWER
+#define WIFI_TX_POWER     WIFI_POWER_15dBm
+#endif
+#define WIFI_AP_CHANNEL   1       // canal da rede própria (1, 6 ou 11; alguns notebooks não enxergam o 11)
+#define WIFI_LOOP_MS      250     // intervalo das checagens de rede (AP / reconexão)
+#define OTA_LOOP_MS       100     // intervalo entre escutas do OTA (com o torrador parado)
+
+// ================= Tarefas =================
+#define CONTROL_PERIOD_MS  5      // período da tarefa de controle (termopar, travas, resistência)
+#define CONTROL_TASK_PRIO  5      // acima do servidor web (3, platformio.ini) e do loop() (1)
+#define CONTROL_TASK_STACK 6144
 
 // ================= Pinos =================
 #if CONFIG_IDF_TARGET_ESP32C3
@@ -87,6 +101,7 @@
 
 // ================= Motor 24 V (só HW_POPPER) =================
 #define VMOT_DIVIDER       11.0f  // (100k + 10k) / 10k
+#define VMOT_READ_MS       50     // intervalo de leitura do ADC (média de 4 amostras)
 #define VMOT_MIN_MV        1000   // no pino do ADC: acima disso o +24V_MOT está presente (motor alimentado)
 #define VMOT_SETTLE_MS     100    // +24V_MOT presente há esse tempo antes de acionar o MOC (K2 fechar)
 #define MOTOR_OFF_DELAY_MS 50     // MOC desligado há esse tempo antes de abrir o K1 (K2 abre sem corrente)
@@ -116,12 +131,13 @@
 #define HEATER_WINDOW_MS   1000   // janela do PWM lento da resistência
 
 // PID (modo automático, controla pelo BT). Unidades: % de potência por °C.
-#define PID_KP   5.0f
-#define PID_KI   0.05f
+#define PID_KP   3.0f   // era 5: oscilava ±5 °C em volta do alvo (ciclo de ~25 s)
+#define PID_KI   0.1f   // era 0,05: levava minutos para chegar no alvo
 #define PID_KD   0.0f
 
 // ================= Torra / perfis =================
 #define ROAST_LOG_MAX          3600    // pontos do registro (1 por segundo -> 60 min)
+#define ROAST_LOG_CHUNK        400     // pontos por resposta do /api/roast (~11 KB); a página pede o resto em seguida
 #define ROAST_MAX_S            3600    // torra é encerrada automaticamente após esse tempo
 #define ROAST_MIN_SAVE_PTS     30      // torras com menos pontos que isso não sobrescrevem a última salva
 #define PROFILE_MAX_PTS        24      // pontos por perfil
@@ -131,19 +147,22 @@
 // Pré-aquecimento -> aviso -> carga (queda do BT) -> rampa de RoR -> temperatura final ->
 // resfriamento (só fan) -> aviso de café pronto. Os 7 primeiros são só os padrões:
 // a página altera e grava em /routine.txt.
-#define RT_PREHEAT_C        160.0f  // temperatura do pré-aquecimento (BT)
-#define RT_ROR_C_MIN        10.0f   // RoR alvo da torra (°C/min)
+#define RT_PREHEAT_C        120.0f  // temperatura do pré-aquecimento (BT), com a câmara vazia
+                                    // (vazia e tampada ela estabiliza em ~130 °C)
+#define RT_ROR_C_MIN        10.0f   // RoR alvo da torra (°C/min), mantido do café colocado até o final
+#define RT_ROR_WIN_S        30      // janela da medição do RoR mostrado na página (regressão linear do BT)
+#define RT_ROR_MIN_S        10      // RoR só é medido com pelo menos isso de dados
+#define RT_RAMP_LEAD_C      10.0f   // alvo da rampa nunca fica mais que isso acima do BT (sem recuperar a queda)
 #define RT_FINAL_C          210.0f  // BT que encerra a torra e começa o resfriamento
 #define RT_COOL_END_C       45.0f   // BT em que o resfriamento termina (café pronto)
 #define RT_CHARGE_DROP_C    10.0f   // queda do BT que indica que o café foi colocado
 #define RT_FAN_PCT          80      // fan no pré-aquecimento e na torra
 #define RT_FAN_COOL_PCT     100     // fan no resfriamento
-#define RT_READY_BAND_C     2.0f    // pré-aquecido quando BT >= alvo - isso
+#define RT_READY_BAND_C     2.0f    // pré-aquecido quando BT >= alvo - isso (até lá, potência máxima)
+#define RT_HOLD_INIT_PCT    80.0f   // potência inicial do PID ao segurar o pré-aquecimento (~a de manutenção)
 #define RT_CHARGE_WINDOW_S  15      // a queda da carga precisa acontecer dentro dessa janela
-#define RT_TP_RISE_C        1.5f    // virada: BT subiu isso acima do mínimo depois da carga
+#define RT_TP_RISE_C        1.5f    // virada (só registro): BT subiu isso acima do mínimo depois da carga
 #define RT_TP_MIN_S         10      // virada só vale depois desse tempo de torra
-#define RT_TP_TIMEOUT_S     180     // sem virada até aqui -> a rampa começa mesmo assim
-#define RT_RAMP_LEAD_C      10.0f   // alvo da rampa para de subir se ficar isso à frente do BT
 #define RT_PREHEAT_MAX_S    900     // pré-aquecimento que não chega no alvo -> cancela
 #define RT_READY_MAX_S      900     // pré-aquecido esperando o café por mais que isso -> cancela
 #define RT_CLIENT_TIMEOUT_MS 300000 // durante a rotina: página pode ficar 5 min sem comunicação
@@ -164,14 +183,17 @@
 #define HEAT_CHECK_MIN_PCT     80      // resistência acima disso...
 #define HEAT_CHECK_MS          120000  // ...por esse tempo...
 #define HEAT_CHECK_RISE_C      5.0f    // ...sem o BT subir isso -> falha (termopar fora do lugar/travado)
-#define HEAT_CHECK_MAX_BT_C    150.0f  // só vale com o BT abaixo disso
+#define HEAT_CHECK_MAX_BT_C    100.0f  // só vale com o BT abaixo disso (acima, a pipoqueira pode estabilizar de verdade)
 #define REQUIRE_SENSOR_FOR_HEAT 1      // 1 = exige pelo menos um termopar válido para aquecer
 #define TC_FAULT_COUNT         3       // leituras ruins seguidas antes de declarar o termopar com falha
 #define CLIENT_TIMEOUT_MS      10000   // página sem comunicação -> resistência desarma
 #define COOLDOWN_TEMP_C        60.0f   // acima disso a fan não desliga (resfriamento)
+#define COOLDOWN_HYST_C        10.0f   // ...e o resfriamento só termina abaixo de 60 - 10 = 50 °C
+#define COOLDOWN_END_MS        5000    // ...por esse tempo seguido (ignora o ruído da leitura)
 #define COOLDOWN_FAN_PCT       60      // fan mínima durante o resfriamento
 #define COOLDOWN_MIN_MS        30000   // após desligar a resistência, fan fica ligada no mínimo esse tempo
-// O servidor web pode segurar o loop até 5 s (HTTP_MAX_*_WAIT do WebServer) com um cliente de sinal
-// fraco; o watchdog fica acima disso e quem protege a resistência num travamento é o HEATER_STALL_MS.
-#define WDT_TIMEOUT_S          15      // loop travado por mais que isso -> reinicia (saídas voltam a LOW)
+// O controle roda numa tarefa própria e é a única vigiada pelo watchdog; a página e o Wi-Fi não
+// seguram mais o controle. Os 15 s ficam como margem; quem protege a resistência num travamento
+// é o HEATER_STALL_MS (um timer desliga o MOC/SSR se o controle parar de rodar).
+#define WDT_TIMEOUT_S          15      // tarefa de controle travada por mais que isso -> reinicia (saídas voltam a LOW)
 #define HEATER_STALL_MS        300     // controle sem rodar por esse tempo -> timer desliga a resistência

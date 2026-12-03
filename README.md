@@ -208,7 +208,8 @@ Outras proteções:
   Só sai com "Limpar falha", depois que a temperatura cair.
 - **Resfriamento:** depois de aquecer, a fan não desce de 60 % por 30 s, nem enquanto a temperatura estiver
   acima de 60 °C.
-- **Watchdog:** se o firmware travar por 3 s, o ESP32 reinicia e as saídas voltam a desligado.
+- **Watchdog:** se a tarefa de controle travar por 3 s, o ESP32 reinicia e as saídas voltam a desligado.
+  A página e o Wi-Fi rodam em outras tarefas: uma conexão lenta não segura o controle nem reinicia o torrador.
 - **Termopar solto ou fora do lugar:** leitura zerada do MAX6675 conta como "sem comunicação" (o SO tem
   pull-up). Com a resistência ≥ 80 % por 2 min e o BT abaixo de 150 °C sem subir 5 °C, trava como falha
   (`HEAT_CHECK_*`).
@@ -314,10 +315,10 @@ pio run -e esp32-c3-supermini-ota -t upload
 O monitor serial mostra o endereço logo no boot:
 
 ```
-=== Torrador v0.3 ===
+=== Torrador v0.4 ===
 Conectando em MinhaRede
 ........
-Wi-Fi: http://192.168.15.4  ou  http://torrador.local
+Wi-Fi: http://192.168.15.4  ou  http://torrador.local  (sinal -55 dBm)
 ```
 
 - **Com Wi-Fi configurado:** abra o IP mostrado (ou `http://torrador.local`) num aparelho **na mesma rede**.
@@ -372,9 +373,9 @@ O quadro **Rotina de torra** faz a torra inteira sozinho, em fases:
 
 | Fase | O que acontece | Passa para a próxima quando |
 |---|---|---|
-| **Pré-aquecimento** | Fan na velocidade da torra; o PID leva o BT até a temperatura de pré-aquecimento. | BT chega a 2 °C do alvo → **aviso "pode colocar o café"**. |
-| **Coloque o café** | Segura a temperatura de pré-aquecimento e espera. | O BT cai de repente (queda configurável, padrão 10 °C em até 15 s) = café colocado. Também dá para apertar **Café colocado**. |
-| **Torra** | O cronômetro começa na carga. Até a *virada* (BT parar de cair) o alvo continua no pré-aquecimento, com potência alta. Depois, o alvo sobe a uma RoR constante (padrão 10 °C/min) a partir do BT da virada. | BT chega na temperatura final → **aviso**. **Finalizar torra** encerra antes. |
+| **Pré-aquecimento** | Fan (motor) ligada e resistência a 100 % até o BT chegar perto da temperatura de pré-aquecimento (padrão 120 °C; vazia e tampada a pipoqueira estabiliza em ~130 °C). | BT chega a 2 °C do alvo → **aviso "pode colocar o café"**. |
+| **Coloque o café** | O PID segura a temperatura de pré-aquecimento (partindo de 80 % de potência, `RT_HOLD_INIT_PCT`) e espera. | O BT cai de repente (queda configurável, padrão 10 °C em até 15 s) = café colocado. Também dá para apertar **Café colocado**. |
+| **Torra** | **RoR constante, sem tempo de torra.** O cronômetro começa na carga. O alvo do PID começa no BT da carga e sobe exatamente no RoR configurado (padrão 10 °C/min). O alvo nunca fica mais que 10 °C acima do BT (`RT_RAMP_LEAD_C`): na queda da carga ele desce junto e a rampa recomeça de onde o BT estiver, sem tentar recuperar os graus perdidos. Se o BT sobe mais rápido que o RoR, o PID corta a potência. | BT chega na temperatura final → **aviso**. **Finalizar torra** encerra antes. |
 | **Resfriamento** | Resistência desligada, fan no máximo do resfriamento. O registro continua. | BT cai até o fim do resfriamento (padrão 45 °C). |
 | **Pronto** | Fan desligada e torra salva como última torra → **aviso "café pronto"**. | **OK** volta ao início. |
 
@@ -392,6 +393,14 @@ O quadro **Rotina de torra** faz a torra inteira sozinho, em fases:
   a rotina **não religa sozinha**: durante a torra vai direto para o resfriamento; antes dela, é cancelada.
 - Se o RoR não for alcançado (resistência fraca), o alvo para de subir quando fica 10 °C à frente do BT
   (`RT_RAMP_LEAD_C`), para não disparar.
+- Por que rampa de temperatura, e não controle direto do RoR medido: o RoR medido (inclinação do BT em
+  30 s, `RT_ROR_WIN_S`) chega ~15 s atrasado, e a pipoqueira responde em segundos (±2–3 °C/s); o controle
+  direto oscilava entre 0 e 100 %. Seguindo a rampa pela temperatura, o RoR fica no alvo: no 1º teste
+  com café (03/12/2026) deu 10,3 °C/min de média com alvo 10, BT a ~1 °C da rampa.
+- A *virada* (BT parar de cair depois da carga) só é registrada (página e log); não muda o controle.
+- **Limite atual:** com o motor a 24 V o fluxo de ar é grande e, com café, a potência chega a ~100 % perto
+  de 160 °C. Acima disso o RoR cai. Para torras mais escuras é preciso menos ar (fonte no mínimo, entrada
+  de ar parcialmente tampada ou resistor em série com o motor).
 - Com `LOGGER_ONLY = 1` a rotina só acompanha: detecta as fases pela temperatura e avisa,
   mas você liga e desliga a pipoqueira. A rampa de RoR aparece no gráfico como alvo, para comparar.
 
@@ -480,9 +489,10 @@ Todos os ajustes ficam em `src/config.h`. Os mais usados:
 | `CLIENT_TIMEOUT_MS` | `10000` | Tempo sem comunicação com a página até desarmar. |
 | `RT_CLIENT_TIMEOUT_MS` | `300000` | O mesmo, durante a rotina de torra (5 min). |
 | `COOLDOWN_TEMP_C` / `COOLDOWN_FAN_PCT` / `COOLDOWN_MIN_MS` | `60` / `60` / `30000` | Resfriamento obrigatório. |
-| `PID_KP` / `PID_KI` / `PID_KD` | `5` / `0.05` / `0` | Ganhos do PID (**ainda não ajustados**). |
-| `RT_*` | — | Padrões e tempos da rotina de torra (pré-aquecimento, RoR, temperatura final, detecção da carga e da virada, limites de espera). |
-| `HEAT_CHECK_*` | `80` / `120000` / `5` / `150` | Falha se a resistência fica ≥ 80 % por 2 min sem o BT subir 5 °C (só com BT < 150 °C). |
+| `PID_KP` / `PID_KI` / `PID_KD` | `3` / `0.1` / `0` | Ganhos do PID (ajustados no 1º teste; anti-windup por integração condicional). |
+| `RT_*` | — | Padrões e tempos da rotina de torra (pré-aquecimento, RoR, temperatura final, detecção da carga e da virada, limites de espera, `RT_RAMP_LEAD_C`, `RT_HOLD_INIT_PCT`). |
+| `HEAT_CHECK_*` | `80` / `120000` / `5` / `100` | Falha se a resistência fica ≥ 80 % por 2 min sem o BT subir 5 °C acima do menor valor (só com BT < 100 °C: acima disso a pipoqueira pode estabilizar de verdade). |
+| `COOLDOWN_HYST_C` / `COOLDOWN_END_MS` | `10` / `5000` | O resfriamento começa acima de 60 °C e só termina abaixo de 50 °C por 5 s (sem o motor ficar ligando e desligando). |
 | `HEATER_WINDOW_MS` | `1000` | Janela do PWM lento da resistência (SSR ou MOC3043). |
 | `ZC_DEBOUNCE_US` | `4000` | Filtro do zero-cross. Ajuste se o ZC marcar muito diferente de 120 Hz. |
 | `GATE_PULSE_US` | `200` | Largura do pulso no TRIAC. Aumente se a fan oscilar. |
@@ -503,7 +513,7 @@ A página usa esta API, que também serve para scripts ou outros clientes. Os `P
 | POST | `/api/roast/start` | — | Inicia a torra. |
 | POST | `/api/roast/stop` | — | Finaliza e salva a torra. |
 | POST | `/api/routine` | `do` (`start`/`cfg`/`charge`/`end`/`abort`); em `start`/`cfg`: `preheat`, `ror`, `final`, `cool`, `drop`, `fan`, `fan_cool` | Rotina de torra: iniciar, salvar parâmetros, marcar a carga, encerrar a torra (vai para o resfriamento), cancelar / OK. |
-| GET | `/api/roast` | `from` | Registro da torra atual (CSV) a partir do ponto `from`. |
+| GET | `/api/roast` | `from` | Registro da torra atual (CSV) a partir do ponto `from`, em blocos de até 400 pontos (`#more=1` = ainda tem mais). |
 | GET | `/api/last` | `dl` | Última torra salva (CSV). `dl=1` baixa como arquivo. |
 | GET | `/api/profiles` | — | Lista de perfis (JSON). |
 | GET | `/api/profile` | `id` | Conteúdo do perfil. |
@@ -535,6 +545,7 @@ curl -X POST http://torrador.local/api/cmd -d fan=60
 | ZC em 0 Hz / "Sem zero-cross" | O módulo da fan está sem rede ou o pino Z-C não está no GPIO 27. Sem isso a resistência não liga (é proposital). |
 | Fan oscilando | Ajuste `GATE_PULSE_US` (aumentar) e `ZC_DEBOUNCE_US`. |
 | Resistência desarma sozinha | Leia o aviso 🔒 na página ou o log serial (`[TRAVA] ...`). |
+| Página lenta ou caindo | Veja o sinal no serial (`sinal -70 dBm`) ou no campo `rssi` do `/api/state`. Pior que ~-75 dBm: aproxime do roteador. Na rede própria, o `ap_rssi` do `/api/state` mostra o sinal do aparelho visto pela placa. `WIFI_TX_POWER` (`config.h`) em 15 dBm foi o que funcionou nesta placa; 8,5 dBm é fraco demais e 19,5 dBm caiu durante o aquecimento. Prefira o IP ao `.local`, que é lento em alguns celulares. |
 | `.env não encontrado` na compilação | Crie o `.env` a partir do `.env.example`. Sem ele, o ESP32 sobe em modo AP. |
 
 ---
@@ -547,17 +558,23 @@ curl -X POST http://torrador.local/api/cmd -d fan=60
 ├── scheme/              # mapas da placa da pipoqueira e da caixa, ligações, pinos (info.txt)
 ├── .env.example         # modelo de configuração do Wi-Fi (copie para .env)
 ├── scripts/
-│   └── load_env.py      # lê o .env e passa para o firmware como #define
+│   ├── load_env.py      # lê o .env e passa para o firmware como #define
+│   └── gzip_page.py     # comprime a página (web_page.h) em gzip na compilação
 └── src/
     ├── config.h         # pinagem, limites de segurança, PID, ajustes
     ├── main.cpp         # controle, travas, termopares, perfis, torra, servidor web
-    └── web_page.h       # página web (HTML/CSS/JS embutido)
+    └── web_page.h       # página web (HTML/CSS/JS); vai comprimida para o firmware
 ```
 
 Detalhes de implementação:
 
 - **Motor (placa da pipoqueira):** liga/desliga pelo K1; o IO0 confirma os 24 V e `motorUpdate()` garante a ordem MOC → K1 ao desligar.
 - **Fan (montagem antiga):** a interrupção do zero-cross agenda, via `esp_timer`, o disparo do TRIAC com atraso proporcional à velocidade.
-- **Resistência:** PWM lento (janela de 1 s) no SSR ou no MOC3043.
+- **Tarefas:** o controle (termopares, travas, resistência, motor, registro) roda numa tarefa FreeRTOS própria a cada 5 ms, com prioridade acima do servidor web. A página usa o ESPAsyncWebServer (tarefa `async_tcp`, várias conexões ao mesmo tempo). O `loop()` só cuida do Wi-Fi, do OTA, da gravação da última torra e do serial. O estado compartilhado é protegido por um mutex (`Lock`).
+- **Versão do framework:** fixada em `espressif32 @ 6.13.0` (Arduino core 2.0.17) no `platformio.ini`.
+- **Wi-Fi:** sem economia de energia (`WiFi.setSleep(false)`), que atrasava cada requisição em 100-300 ms. Potência do rádio em 15 dBm e rede própria no canal 1 (`WIFI_TX_POWER`, `WIFI_AP_CHANNEL`): testado com motor e resistência a 100% sem nenhuma queda; com 8,5 dBm a autenticação falhava e com 19,5 dBm a rede caiu durante o aquecimento. O `/api/state` também informa `chip_c` (temperatura do chip), `ap_rssi` (sinal do aparelho mais fraco na rede própria) e `vmot_mv` (tensão no pino do VMOT). O `/api/state` informa `rssi` (só no modo estação), `heap` e `heap_max` para diagnóstico.
+- **Página:** vai para o firmware comprimida em gzip (~10 KB em vez de ~30 KB) e com ETag: com o firmware igual, o navegador reaproveita a página já baixada.
+- **Resistência:** PWM lento (janela de 1 s) no SSR ou no MOC3043. A potência é calculada no início de cada janela (um pulso por janela). O PID tem anti-windup (integração condicional), então não passa do alvo depois do pré-aquecimento.
+- **Última torra:** gravada aos poucos pelo `loop()` em `/last.tmp` e renomeada para `/last.csv` no fim, sem parar o controle.
 - **Armazenamento:** perfis e última torra ficam no LittleFS. Placa da pipoqueira: `partitions_ota.csv` (2 × 1,6 MB de programa para OTA + 640 KB de arquivos). Montagem antiga: `huge_app` (3 MB de programa e ~900 KB de arquivos, sem OTA).
-- **OTA:** ArduinoOTA, só atendido com o torrador parado; o watchdog é suspenso durante a autenticação e a gravação.
+- **OTA:** ArduinoOTA, só atendido com o torrador parado. Durante a gravação, a tarefa de controle mantém tudo desligado e a página recusa comandos.

@@ -192,4 +192,8 @@
 #define COOLDOWN_END_MS        5000    // ...por esse tempo seguido (ignora o ruído da leitura)
 #define COOLDOWN_FAN_PCT       60      // fan mínima durante o resfriamento
 #define COOLDOWN_MIN_MS        30000   // após desligar a resistência, fan fica ligada no mínimo esse tempo
-#define WDT_TIMEOUT_S          3       // tarefa de controle travada -> reinicia (saídas voltam a LOW)
+// O controle roda numa tarefa própria e é a única vigiada pelo watchdog; a página e o Wi-Fi não
+// seguram mais o controle. Os 15 s ficam como margem; quem protege a resistência num travamento
+// é o HEATER_STALL_MS (um timer desliga o MOC/SSR se o controle parar de rodar).
+#define WDT_TIMEOUT_S          15      // tarefa de controle travada por mais que isso -> reinicia (saídas voltam a LOW)
+#define HEATER_STALL_MS        300     // controle sem rodar por esse tempo -> timer desliga a resistência

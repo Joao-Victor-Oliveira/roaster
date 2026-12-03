@@ -126,7 +126,7 @@ summary{cursor:pointer}
 <button id="reset" class="hide">Limpar falha</button>
 </main><script>
 const $=id=>document.getElementById(id);
-let S={},editing={},live=[],tab='roast',prevRoasting=false;
+let S={},editing={},live=[],tab='roast',prevRoasting=false,prevSaving=false;
 let cur={id:-1,rows:[],busy:false},last=null,active={id:'',pts:[]},ed={id:'',rows:[]};
 const fmtT=s=>{s=Math.max(0,Math.round(s));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')};
 const parseT=v=>{v=String(v).trim();if(v.includes(':')){const[a,b]=v.split(':');return(+a)*60+(+b)}return Math.round(parseFloat(v)*60)};
@@ -185,10 +185,10 @@ function renderRoutine(s){const r=s.rt,ph=r.ph,act=ph!='off'&&ph!='done',order=[
   $('rtph').textContent=PH[ph];$('rtph').classList.toggle('hot',act);
   for(const el of $('rtsteps').children){const i=order.indexOf(el.dataset.p);el.className=i==ci?'cur':i<ci?'past':''}
   const bt=s.bt==null?'--':s.bt.toFixed(1),L=s.logger;let tx;
-  if(ph=='off')tx=`Pré-aquece a ${r.preheat.toFixed(0)} °C e avisa · detecta o café pela queda de ${r.drop.toFixed(0)} °C · sobe a ${r.ror.toFixed(1)} °C/min até ${r.final.toFixed(0)} °C · resfria até ${r.cool.toFixed(0)} °C e avisa.`+(L?' (Modo só registro: a rotina só acompanha e avisa; ligue e desligue a pipoqueira você mesmo.)':'');
+  if(ph=='off')tx=`Pré-aquece a ${r.preheat.toFixed(0)} °C e avisa · detecta o café pela queda de ${r.drop.toFixed(0)} °C (ou pelo botão) · mantém o RoR em ${r.ror.toFixed(1)} °C/min até ${r.final.toFixed(0)} °C · resfria até ${r.cool.toFixed(0)} °C e avisa.`+(L?' (Modo só registro: a rotina só acompanha e avisa; ligue e desligue a pipoqueira você mesmo.)':'');
   else if(ph=='preheat')tx=(L?'Ligue a pipoqueira. ':'')+`Aquecendo até ${r.preheat.toFixed(0)} °C · BT ${bt} °C · ${fmtT(r.t)}`;
   else if(ph=='ready')tx=`Pré-aquecido. Coloque o café: uma queda de ${r.drop.toFixed(0)} °C inicia a torra (ou aperte "Café colocado"). Esperando há ${fmtT(r.t)}.`;
-  else if(ph=='roast')tx=r.tp?`Rampa de ${r.ror.toFixed(1)} °C/min desde ${fmtT(r.tp_t)} · alvo agora ${r.sp==null?'--':r.sp.toFixed(1)} °C · final ${r.final.toFixed(0)} °C`:`Esperando a virada (BT parar de cair)… depois o alvo sobe a ${r.ror.toFixed(1)} °C/min até ${r.final.toFixed(0)} °C`;
+  else if(ph=='roast')tx=`Rampa de ${r.ror.toFixed(1)} °C/min · alvo agora ${r.sp==null?'--':r.sp.toFixed(1)} °C · BT ${bt} °C · RoR medido ${r.ror_now==null?'--':(r.ror_now>0?'+':'')+r.ror_now.toFixed(1)} °C/min · potência ${s.heat.toFixed(0)}% · termina em ${r.final.toFixed(0)} °C`+(r.tp?` · virada em ${fmtT(r.tp_t)}`:'');
   else if(ph=='cool')tx=(L?'Desligue o aquecimento e resfrie o café. ':'Resistência desligada, fan ligada. ')+`Resfriando até ${r.cool.toFixed(0)} °C · BT ${bt} °C · ${fmtT(r.t)}`;
   else tx='☕ Café pronto! A torra foi salva como última torra.'+(L?' Pode desligar a pipoqueira.':'');
   $('rtinfo').textContent=tx+(r.prof?` · parâmetros do perfil "${r.prof}"`:'');
@@ -234,8 +234,10 @@ async function syncRoast(s){
   if(s.roast_id!==cur.id){cur={id:s.roast_id,rows:[],busy:false}}
   if(cur.busy||s.roast_id==0||s.roast_n<=cur.rows.length)return;
   cur.busy=true;const want=cur.id;
-  try{const p=parseCsv(await api('/api/roast?from='+cur.rows.length,null,'GET'));
-    if(+p.meta.id===want&&+p.meta.from===cur.rows.length&&cur.id===want)cur.rows.push(...p.rows)}catch(e){}
+  // O ESP manda o registro em blocos; "#more=1" = ainda tem mais, pede o próximo bloco em seguida
+  try{for(let k=0;k<20;k++){const p=parseCsv(await api('/api/roast?from='+cur.rows.length,null,'GET'));
+    if(+p.meta.id!==want||+p.meta.from!==cur.rows.length||cur.id!==want)break;
+    cur.rows.push(...p.rows);if(p.meta.more!=='1')break}}catch(e){}
   cur.busy=false}
 async function loadLast(){
   try{const p=parseCsv(await api('/api/last',null,'GET'));last=p;
@@ -253,7 +255,8 @@ async function poll(){
     live.push([s.uptime,s.bt,s.et,s.heat]);if(live.length>1200)live.shift();
     {const r=ror(live.slice(-120).map(h=>[h[0],h[1]]));const v=r.length?r[r.length-1][1]:null;$('rornow').textContent=v==null?'--':(v>0?'+':'')+v.toFixed(1)}
     await syncRoast(s);await syncActive(s);
-    if(prevRoasting&&!s.roasting)loadLast();prevRoasting=s.roasting;
+    // A última torra é gravada aos poucos depois de finalizar: recarrega quando a gravação termina
+    if((prevRoasting&&!s.roasting&&!s.saving)||(prevSaving&&!s.saving))loadLast();prevRoasting=s.roasting;prevSaving=s.saving;
     draw();
   }catch(e){$('conn').textContent='offline';$('conn').style.background='var(--et)'}
   setTimeout(poll,500)}

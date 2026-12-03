@@ -1,4 +1,4 @@
-// Torrador de café - firmware v0.3
+// Torrador de café - firmware v0.4
 // HW_POPPER (ESP32-C3, placa da pipoqueira): MAX6675 (BT) + motor 24 V pelo relé K1 +
 //   resistência pelo MOC3043/BTA41 (alimentados pelo +24V_MOT) + buzzer. Mapas em scheme/.
 // Outras placas: ESP32/ESP32-S3 + MAX31855/MAX6675 (BT/ET) + SSR + módulo de ângulo de fase (fan).
@@ -7,20 +7,38 @@
 // confirmada (zero-cross presente, ou +24V_MOT medido no ADC) e depois do tempo de aceleração.
 // Essa checagem é feita tanto na lógica de controle quanto em setHeater(), o único ponto que
 // escreve no pino da resistência.
+//
+// Tarefas: o controle (termopar, travas, resistência, motor, registro) roda numa tarefa própria de
+// prioridade alta (controlTask); a página roda na tarefa do servidor assíncrono (async_tcp); o
+// loop() cuida do Wi-Fi, OTA, gravação da última torra e serial. O estado compartilhado é
+// protegido pelo gLock (classe Lock).
 
 #include <Arduino.h>
 #include <driver/gpio.h>
 #include <WiFi.h>
-#include <WebServer.h>
+#include <ESPAsyncWebServer.h>
 #include <ESPmDNS.h>
 #include <LittleFS.h>
 #include <esp_timer.h>
 #include <esp_task_wdt.h>
+#include <esp_wifi.h>
 #include "config.h"
 #if OTA_ENABLED
 #include <ArduinoOTA.h>
 #endif
-#include "web_page.h"
+#if HW_POPPER && ESP_ARDUINO_VERSION_MAJOR < 3
+#include <driver/adc.h>
+#include <esp_adc_cal.h>
+#endif
+#include "web_page_gz.h"   // gerado de web_page.h por scripts/gzip_page.py na compilação
+
+// ---------------- Concorrência ----------------
+static SemaphoreHandle_t gLock;
+struct Lock {   // trava o estado compartilhado enquanto existir (pode ser aninhada)
+  Lock() { xSemaphoreTakeRecursive(gLock, portMAX_DELAY); }
+  ~Lock() { xSemaphoreGiveRecursive(gLock); }
+};
+static volatile bool otaActive = false;   // gravando firmware pelo Wi-Fi: tudo desligado
 
 // ---------------- Termopares ----------------
 struct Thermo {
@@ -30,6 +48,7 @@ struct Thermo {
   uint8_t fault = 0;    // bits: 1=aberto, 2=curto GND, 4=curto VCC, 0x80=sem comunicação
   uint8_t badCount = 0;
   uint32_t raw = 0;     // última palavra lida do MAX31855 (diagnóstico)
+  Thermo(const char *n, int pin) : name(n), cs(pin) {}
   bool valid() const { return badCount < TC_FAULT_COUNT && !isnan(c); }
 };
 Thermo bt{"BT", PIN_TC_CS_BT};
@@ -43,6 +62,7 @@ static uint32_t heaterOffMs = 0;      // quando o MOC foi desligado pela última
 static uint32_t motorOffMs = 0;       // quando o K1 foi desligado pela última vez
 static uint32_t motorOnMs = 0;        // quando o K1 foi ligado pela última vez
 static float vmotV = 0;               // tensão do +24V_MOT (V)
+static uint32_t vmotPinMv = 0;        // tensão no pino do ADC (mV), diagnóstico: ~3000 = saturado
 static uint32_t vmotOkSince = 0;      // desde quando o +24V_MOT está presente (0 = ausente)
 static uint32_t vmotStuckSince = 0;   // +24V_MOT presente com o K1 desligado
 #else
@@ -103,6 +123,7 @@ struct {
   bool tp = false;                         // virada (turning point) já detectada
   float minBt = NAN;                       // menor BT depois da carga
   uint32_t tpS = 0;
+  float holdPct = 50;                      // potência média segurando o pré-aquecimento (ponto de partida do controle de RoR)
   String alert;                            // último aviso
   uint32_t alertId = 0;                    // muda a cada aviso (a página toca o alarme)
 } rt;
@@ -119,7 +140,7 @@ uint32_t roastStartMs = 0;
 uint32_t roastLastLogMs = 0;
 String roastProfile;
 
-WebServer server(80);
+AsyncWebServer server(80);
 
 // =================================================================
 // Buzzer (só HW_POPPER): bipes curtos sem travar o loop
@@ -163,14 +184,41 @@ static void writeMotor(bool on) {
   motorPin = on;
 }
 
+// ADC do +24V_MOT. No core 2.x o analogReadMilliVolts() refaz a configuração do pino e a
+// calibração (leitura do eFuse) a cada chamada: aqui a calibração é feita uma vez só.
+#if ESP_ARDUINO_VERSION_MAJOR < 3
+static esp_adc_cal_characteristics_t adcChars;
+static adc1_channel_t vmotCh;
+#endif
+
+static void vmotAdcInit() {
+#if ESP_ARDUINO_VERSION_MAJOR < 3
+  vmotCh = (adc1_channel_t)digitalPinToAnalogChannel(PIN_VMOT);
+  adc1_config_width(ADC_WIDTH_BIT_12);
+  adc1_config_channel_atten(vmotCh, ADC_ATTEN_DB_12);
+  esp_adc_cal_characterize(ADC_UNIT_1, ADC_ATTEN_DB_12, ADC_WIDTH_BIT_12, 1100, &adcChars);
+#else
+  analogSetPinAttenuation(PIN_VMOT, ADC_11db);
+#endif
+}
+
+static uint32_t vmotReadMv() {
+#if ESP_ARDUINO_VERSION_MAJOR < 3
+  return esp_adc_cal_raw_to_voltage(adc1_get_raw(vmotCh), &adcChars);
+#else
+  return analogReadMilliVolts(PIN_VMOT);
+#endif
+}
+
 static void readVmot() {
   static uint32_t last = 0;
   uint32_t now = millis();
-  if (now - last < 20) return;
+  if (now - last < VMOT_READ_MS) return;
   last = now;
   uint32_t mv = 0;
-  for (int i = 0; i < 4; i++) mv += analogReadMilliVolts(PIN_VMOT);
+  for (int i = 0; i < 4; i++) mv += vmotReadMv();
   mv /= 4;
+  vmotPinMv = mv;
   vmotV = mv * VMOT_DIVIDER / 1000.0f;
   if (mv >= VMOT_MIN_MV) {
     if (!vmotOkSince) vmotOkSince = now | 1;
@@ -280,7 +328,8 @@ static void setHeater(bool on) {
 // MAX6675 / MAX31855 (TC_CHIP em config.h)
 // =================================================================
 // Leitura por bit-bang (~100 kHz): os dois chips são lentos e só enviam dados, e assim não depende
-// do periférico SPI de cada ESP. O bit sai na borda de descida do SCK e é lido com o SCK em alto.
+// do periférico SPI de cada ESP. O bit sai na borda de descida do SCK e é lido com o SCK em baixo
+// (~5 µs depois da descida). Leva ~0,2 ms e não desliga as interrupções.
 static uint32_t tcShiftIn(int cs, uint8_t bits) {
   uint32_t v = 0;
   digitalWrite(cs, LOW);
@@ -464,47 +513,42 @@ static float profileAt(float t, uint8_t *fan) {
 // =================================================================
 static int16_t toLog(float v) { return isnan(v) ? NO_VAL : (int16_t)lroundf(v * 10); }
 
-static void appendLogVal(String &s, int16_t v) {
-  if (v != NO_VAL) s += String(v / 10.0f, 1);
+// Décimos de °C em texto ("123.4"), sem float nem String temporária; vazio = sem valor
+static int fmtLogVal(char *b, int16_t v) {
+  if (v == NO_VAL) return 0;
+  int a = v < 0 ? -v : v;
+  return sprintf(b, "%s%d.%d", v < 0 ? "-" : "", a / 10, a % 10);
 }
 
 static void appendLogRow(String &s, const LogPt &p) {
-  s += p.t; s += ',';
-  appendLogVal(s, p.bt); s += ',';
-  appendLogVal(s, p.et); s += ',';
-  appendLogVal(s, p.sp); s += ',';
-  s += p.heat; s += ',';
-  s += p.fan; s += '\n';
+  char b[48];
+  int n = sprintf(b, "%u,", (unsigned)p.t);
+  n += fmtLogVal(b + n, p.bt); b[n++] = ',';
+  n += fmtLogVal(b + n, p.et); b[n++] = ',';
+  n += fmtLogVal(b + n, p.sp);
+  sprintf(b + n, ",%u,%u\n", (unsigned)p.heat, (unsigned)p.fan);
+  s += b;
 }
 
-static void logSample() {
-  if (roastN >= ROAST_LOG_MAX) return;
-  roastLog[roastN++] = {
-    (uint16_t)((millis() - roastStartMs) / 1000),
+static bool saveRequested;   // definido junto com a gravação da última torra (lastRoastSaver)
+
+// Ponto do registro no instante atMs. Se o segundo for o mesmo do último ponto, substitui o último
+// (o tempo do registro nunca repete nem volta).
+static void logSample(uint32_t atMs) {
+  LogPt p = {
+    (uint16_t)((atMs - roastStartMs) / 1000),
     toLog(bt.valid() ? bt.c : NAN),
     toLog(USE_ET && et.valid() ? et.c : NAN),
     toLog(spNow),
     (uint8_t)lroundf(heatOutPct),
     fanOut,
   };
-}
-
-static void saveLastRoast() {
-  File f = LittleFS.open("/last.csv", "w");
-  if (!f) { Serial.println("[ERRO] não consegui salvar /last.csv"); return; }
-  f.printf("#profile=%s\n#duration=%u\nt,bt,et,sp,heat,fan\n", roastProfile.c_str(), roastLog[roastN - 1].t);
-  String chunk;
-  for (uint16_t i = 0; i < roastN; i++) {
-    appendLogRow(chunk, roastLog[i]);
-    if (chunk.length() > 2048) {
-      f.print(chunk);
-      chunk = "";
-      esp_task_wdt_reset();   // gravar uma torra longa pode levar alguns segundos
-    }
+  if (roastN && roastLog[roastN - 1].t >= p.t) {
+    p.t = roastLog[roastN - 1].t;
+    roastLog[roastN - 1] = p;
+  } else if (roastN < ROAST_LOG_MAX) {
+    roastLog[roastN++] = p;
   }
-  f.print(chunk);
-  f.close();
-  Serial.printf("[TORRA] %u pontos salvos em /last.csv\n", roastN);
 }
 
 static void startRoast() {
@@ -521,7 +565,7 @@ static void startRoast() {
     cmd.fanReq = prof.pts[0].fan;
     cmd.heatOn = true;   // as travas continuam valendo: se algo estiver errado, desarma no próximo ciclo
   }
-  logSample();
+  logSample(roastStartMs);
   Serial.printf("[TORRA] início #%u %s\n", (unsigned)roastId, roastProfile.c_str());
 }
 
@@ -532,18 +576,20 @@ static void stopRoast(const char *why) {
   roasting = false;
   cmd.heatOn = false;
   heatOutPct = 0;
-  setHeater(false);   // desliga antes de gravar na flash
-  logSample();
+  setHeater(false);
+  logSample(millis());
   Serial.printf("[TORRA] fim: %s (%u pontos)\n", why, roastN);
-  if (roastN >= ROAST_MIN_SAVE_PTS) saveLastRoast();
+  // A gravação na flash (até ~100 KB) é feita aos poucos pelo loop(), fora do controle
+  if (roastN >= ROAST_MIN_SAVE_PTS) saveRequested = true;
 }
 
 // =================================================================
 // Rotina de torra
 // PREHEAT: segura o BT no pré-aquecimento até chegar -> READY (avisa)
 // READY:   segura o pré-aquecimento; queda rápida do BT = carga -> ROAST (t = 0 da torra)
-// ROAST:   até a virada mantém o alvo do pré-aquecimento (potência alta); depois o alvo
-//          sobe a rcfg.ror °C/min a partir do BT da virada. BT >= final -> COOL (avisa)
+// ROAST:   RoR constante: o alvo do PID começa no BT da carga e sobe a rcfg.ror °C/min, nunca mais
+//          que RT_RAMP_LEAD_C acima do BT (a queda da carga só reinicia a rampa mais embaixo).
+//          Não há tempo de torra. BT >= final -> COOL (avisa)
 // COOL:    resistência desligada, fan de resfriamento até rcfg.coolEnd -> DONE (avisa)
 // Com LOGGER_ONLY as fases e avisos funcionam igual, mas nada é acionado (só guia).
 // =================================================================
@@ -560,6 +606,37 @@ static String routineProfileName() {
   if (!isnan(prof.preheat) && prof.preheat != rcfg.preheat) return String();
   if (!isnan(prof.ror) && prof.ror != rcfg.ror) return String();
   return prof.name;
+}
+
+// ---------------- RoR medido (inclinação do BT) ----------------
+// Regressão linear das leituras do BT dos últimos RT_ROR_WIN_S segundos (uma a cada ~300 ms).
+// NAN enquanto houver menos de RT_ROR_MIN_S de dados.
+#define ROR_BUF 128
+static struct { uint32_t ms[ROR_BUF]; float bt[ROR_BUF]; uint8_t n = 0, i = 0; } rorBuf;
+static float rorNow = NAN;   // °C/min
+
+static void rorReset() { rorBuf.n = rorBuf.i = 0; rorNow = NAN; }
+
+static void rorPush(uint32_t now, float b) {
+  rorBuf.ms[rorBuf.i] = now;
+  rorBuf.bt[rorBuf.i] = b;
+  rorBuf.i = (rorBuf.i + 1) % ROR_BUF;
+  if (rorBuf.n < ROR_BUF) rorBuf.n++;
+  // regressão só com os pontos dentro da janela
+  double st = 0, sb = 0, stt = 0, stb = 0;
+  int k = 0;
+  uint32_t tmin = now, tmax = 0;
+  for (uint8_t j = 0; j < rorBuf.n; j++) {
+    uint32_t age = now - rorBuf.ms[j];
+    if (age > RT_ROR_WIN_S * 1000UL) continue;
+    double t = -(double)age / 1000.0;   // segundos (negativo = passado)
+    st += t; sb += rorBuf.bt[j]; stt += t * t; stb += t * rorBuf.bt[j]; k++;
+    if (rorBuf.ms[j] < tmin) tmin = rorBuf.ms[j];
+    if (rorBuf.ms[j] > tmax) tmax = rorBuf.ms[j];
+  }
+  double den = k * stt - st * st;
+  if (k < 5 || tmax - tmin < RT_ROR_MIN_S * 1000UL || den <= 0) { rorNow = NAN; return; }
+  rorNow = (float)((k * stb - st * sb) / den * 60.0);
 }
 
 static void rtAlert(const String &msg) {
@@ -595,9 +672,12 @@ static void rtCharge() {
   rtPhase(PH_ROAST);
   rt.tp = false;
   rt.minBt = bt.valid() ? bt.c : NAN;
+  rt.sp = bt.valid() ? bt.c : NAN;             // a rampa começa no BT da carga
+  pidInteg = constrain(rt.holdPct, 0.0f, 90.0f);
+  pidLastInput = NAN;
   if (!roasting) startRoast();   // o tempo zero da torra é a carga
   String pn = routineProfileName();
-  roastProfile = (pn.length() ? pn + " - rotina " : "Rotina ") + String(rcfg.ror, 1) + " °C/min até " + String(rcfg.final_, 0) + " °C";
+  roastProfile = (pn.length() ? pn + " - rotina " : "Rotina ") + "RoR " + String(rcfg.ror, 1) + " °C/min até " + String(rcfg.final_, 0) + " °C";
   rtAlert("Café colocado - torra iniciada");
 }
 
@@ -655,6 +735,11 @@ static void routineStep(uint32_t now) {
       if (ok && b >= rcfg.preheat - RT_READY_BAND_C) {
         rtPhase(PH_READY);
         rt.histN = rt.histI = 0;
+        // O PID assume a manutenção partindo de uma potência típica, e não de zero: com a parte
+        // integral em zero ele ficava oscilando abaixo do alvo por minutos
+        pidInteg = RT_HOLD_INIT_PCT;
+        pidLastInput = NAN;
+        rt.holdPct = RT_HOLD_INIT_PCT;
         rtAlert("Pré-aquecido (" + String(b, 0) + " °C) - pode colocar o café");
       } else if (phS >= RT_PREHEAT_MAX_S) {
         rtCancel("Pré-aquecimento não chegou a " + String(rcfg.preheat, 0) + " °C em " + String(RT_PREHEAT_MAX_S / 60) + " min");
@@ -664,6 +749,8 @@ static void routineStep(uint32_t now) {
     case PH_READY:
       rt.sp = rcfg.preheat;
       cmd.fanReq = rcfg.fan;
+      // Média da potência que segura o pré-aquecimento (~20 s): ponto de partida do controle de RoR
+      rt.holdPct += (heatOutPct - rt.holdPct) * constrain(dt / 20.0f, 0.0f, 1.0f);
       if (ok && now - rt.histMs >= 1000) {
         rt.histMs = now;
         rt.hist[rt.histI] = b;
@@ -680,21 +767,23 @@ static void routineStep(uint32_t now) {
         rtToCool("Temperatura final atingida (" + String(b, 1) + " °C)");
         break;
       }
-      if (!rt.tp) {
-        rt.sp = rcfg.preheat;   // até a virada: mesma referência do pré-aquecimento (potência alta)
-        if (ok) {
-          if (isnan(rt.minBt) || b < rt.minBt) rt.minBt = b;
-          uint32_t rs = roastSeconds();
-          if ((rs >= RT_TP_MIN_S && b >= rt.minBt + RT_TP_RISE_C) || rs >= RT_TP_TIMEOUT_S) {
-            rt.tp = true;
-            rt.tpS = rs;
-            rt.sp = b;   // a rampa parte do BT atual
-            Serial.printf("[ROTINA] virada em %lu s (mín %.1f °C), rampa de %.1f °C/min\n", (unsigned long)rs, rt.minBt, rcfg.ror);
-          }
+      // Rampa: o alvo sobe exatamente a rcfg.ror °C/min e o PID segue o alvo pela temperatura (que
+      // responde sem atraso; o RoR medido chega ~15 s atrasado e oscilava). O alvo começa no BT da
+      // carga e nunca fica mais que RT_RAMP_LEAD_C acima do BT: se o BT cai (carga), a rampa recomeça
+      // de onde ele estiver, sem tentar recuperar os graus perdidos. Se o BT sobe mais rápido que o
+      // RoR, o alvo continua no RoR e o PID corta a potência.
+      if (ok) {
+        if (isnan(rt.sp)) rt.sp = b;
+        rt.sp = min(rt.sp + rcfg.ror * dt / 60.0f, b + RT_RAMP_LEAD_C);
+      }
+      if (!rt.tp && ok) {
+        if (isnan(rt.minBt) || b < rt.minBt) rt.minBt = b;
+        uint32_t rs = roastSeconds();
+        if (rs >= RT_TP_MIN_S && b >= rt.minBt + RT_TP_RISE_C) {
+          rt.tp = true;
+          rt.tpS = rs;
+          Serial.printf("[ROTINA] virada em %lu s (mín %.1f °C)\n", (unsigned long)rs, rt.minBt);
         }
-      } else if (ok && rt.sp < b + RT_RAMP_LEAD_C) {
-        // Rampa: o alvo sobe a RoR constante; se o BT não acompanha, o alvo espera por ele
-        rt.sp += rcfg.ror * dt / 60.0f;
       }
       break;
 
@@ -713,25 +802,6 @@ static void routineStep(uint32_t now) {
     default:
       break;
   }
-}
-
-// Parâmetros da rotina vindos da página (só os presentes); nullptr = ok
-static const char *parseRoutineCfg(RoutineCfg &c) {
-  static char err[80];
-  auto num = [](const char *k, float &v) { if (server.hasArg(k)) v = server.arg(k).toFloat(); };
-  auto pct = [](const char *k, uint8_t &v) { if (server.hasArg(k)) v = constrain(server.arg(k).toInt(), 0, 100); };
-  num("preheat", c.preheat); num("ror", c.ror); num("final", c.final_); num("cool", c.coolEnd); num("drop", c.drop);
-  pct("fan", c.fan); pct("fan_cool", c.fanCool);
-  float tmax = BT_MAX_C - 10;
-  if (!(c.preheat >= 50 && c.preheat <= tmax)) snprintf(err, sizeof err, "Pré-aquecimento entre 50 e %.0f °C", tmax);
-  else if (!(c.ror >= 1 && c.ror <= 30)) snprintf(err, sizeof err, "RoR entre 1 e 30 °C/min");
-  else if (!(c.final_ >= 100 && c.final_ <= tmax)) snprintf(err, sizeof err, "Temperatura final entre 100 e %.0f °C", tmax);
-  else if (!(c.coolEnd >= 25 && c.coolEnd <= 100)) snprintf(err, sizeof err, "Fim do resfriamento entre 25 e 100 °C");
-  else if (!(c.drop >= 3 && c.drop <= 60)) snprintf(err, sizeof err, "Queda da carga entre 3 e 60 °C");
-  else if (c.fan < FAN_MIN_PCT_FOR_HEAT) snprintf(err, sizeof err, "Fan da torra precisa ser >= %d %%", FAN_MIN_PCT_FOR_HEAT);
-  else if (c.fanCool < COOLDOWN_FAN_PCT) snprintf(err, sizeof err, "Fan do resfriamento precisa ser >= %d %%", COOLDOWN_FAN_PCT);
-  else return nullptr;
-  return err;
 }
 
 // Copia pré-aquecimento / RoR do perfil ativo para a rotina; true se mudou algo
@@ -811,11 +881,30 @@ static void checkStuckRelay() {
 }
 #endif
 
+// Resfriamento por temperatura com histerese: começa acima de COOLDOWN_TEMP_C e só termina depois de
+// COOLDOWN_END_MS seguidos abaixo de COOLDOWN_TEMP_C - COOLDOWN_HYST_C. Sem isso, com o motor parado o
+// calor da câmara fazia o BT voltar a passar do limite e o motor ligava e desligava várias vezes.
+static bool coolHot = false;
+
+static void updateCoolHot(uint32_t now) {   // chamada a cada leitura dos termopares
+  static uint32_t belowSince = 0;
+  bool hot = (bt.valid() && bt.c > COOLDOWN_TEMP_C) || (et.valid() && et.c > COOLDOWN_TEMP_C);
+  bool cold = (!bt.valid() || bt.c < COOLDOWN_TEMP_C - COOLDOWN_HYST_C) &&
+              (!et.valid() || et.c < COOLDOWN_TEMP_C - COOLDOWN_HYST_C);
+  if (hot) {
+    coolHot = true;
+    belowSince = 0;
+  } else if (coolHot && cold) {
+    if (!belowSince) belowSince = now | 1;
+    else if (now - belowSince >= COOLDOWN_END_MS) coolHot = false;
+  } else {
+    belowSince = 0;
+  }
+}
+
 static bool coolingRequired() {
   if (heaterEverOn && millis() - heaterLastOnMs < COOLDOWN_MIN_MS) return true;
-  if (bt.valid() && bt.c > COOLDOWN_TEMP_C) return true;
-  if (et.valid() && et.c > COOLDOWN_TEMP_C) return true;
-  return false;
+  return coolHot;
 }
 
 // Resistência quase no máximo por muito tempo e o BT não sobe: termopar fora do lugar, solto do
@@ -827,8 +916,8 @@ static void checkHeatResponse(uint32_t now) {
     since = 0;
     return;
   }
-  if (!since || bt.c >= btStart + HEAT_CHECK_RISE_C) {
-    since = now | 1;
+  if (!since || bt.c >= btStart + HEAT_CHECK_RISE_C || bt.c < btStart) {
+    since = now | 1;   // recomeça quando sobe o suficiente ou quando o BT cai (ex.: carga do café)
     btStart = bt.c;
   } else if (now - since >= HEAT_CHECK_MS) {
     char buf[96];
@@ -869,13 +958,25 @@ static const char *heatBlockReason(bool *disarm) {
 
 static float pidStep(float dtS) {
   float in = bt.c;
+  // Sem alvo ou sem leitura: saída 0 e o integrador intacto (um NaN aqui contaminava o integrador
+  // para sempre e a resistência nunca mais ligava)
+  if (isnan(spNow) || isnan(in)) return 0;
+  if (isnan(pidInteg)) pidInteg = 0;
   float err = spNow - in;
-  pidInteg += PID_KI * err * dtS;
-  pidInteg = constrain(pidInteg, 0.0f, 100.0f);
   float d = isnan(pidLastInput) ? 0 : (in - pidLastInput) / dtS;
   pidLastInput = in;
-  return constrain(PID_KP * err + pidInteg - PID_KD * d, 0.0f, 100.0f);
+  float p = PID_KP * err - PID_KD * d;
+  // Anti-windup (integração condicional): com a saída saturada, o integrador só anda no sentido que
+  // tira da saturação. Sem isso ele enchia durante o pré-aquecimento (erro grande, saída em 100%)
+  // e o BT passava do alvo, levando minutos para voltar.
+  float i = constrain(pidInteg + PID_KI * err * dtS, 0.0f, 100.0f);
+  float out = p + i;
+  if (!((out > 100 && err > 0) || (out < 0 && err < 0))) pidInteg = i;
+  return constrain(p + pidInteg, 0.0f, 100.0f);
 }
+
+// Pré-aquecimento da rotina: potência máxima até chegar perto do alvo (o PID só segura depois, em PH_READY)
+static bool preheatFullPower() { return cmd.mode == MODE_ROUTINE && rt.ph == PH_PREHEAT; }
 
 // Alvo, fan, travas e resistência (não usado no modo só registro)
 static void controlOutputs(uint32_t now) {
@@ -893,7 +994,7 @@ static void controlOutputs(uint32_t now) {
       spNow = profileAt(t, &cmd.fanReq);
     }
   } else if (cmd.mode == MODE_ROUTINE) {
-    spNow = rt.sp;
+    spNow = rt.sp;   // na torra: alvo em rampa no RoR
   }
 
   // Fan: o pedido, mas com mínimo forçado em falha / resfriamento
@@ -915,26 +1016,43 @@ static void controlOutputs(uint32_t now) {
     Serial.printf("[TRAVA] resistência desarmada: %s\n", blockMsg);
   }
 
-  // Potência
-  static uint32_t lastPid = 0;
-  if (!cmd.heatOn || blockMsg) {
+  // Potência: calculada (PID ou manual) no início de cada janela de HEATER_WINDOW_MS e mantida até o
+  // fim dela, então sai um único pulso por janela. Desligar vale na hora.
+  static uint32_t winStart = 0, lastPid = 0;
+  static bool wasOff = true;
+  bool off = !cmd.heatOn || blockMsg;
+  if (off) {
     heatOutPct = 0;
     pidInteg = 0;
     pidLastInput = NAN;
-    lastPid = now;
-  } else if (cmd.mode == MODE_MANUAL) {
-    heatOutPct = cmd.powerReq;
-  } else if (now - lastPid >= HEATER_WINDOW_MS) {
-    heatOutPct = pidStep((now - lastPid) / 1000.0f);
-    lastPid = now;
+    wasOff = true;
+  } else {
+    bool newWin = now - winStart >= HEATER_WINDOW_MS;
+    if (wasOff) {   // acabou de liberar: começa uma janela agora, sem esperar a próxima
+      newWin = true;
+      winStart = now;
+      lastPid = now - HEATER_WINDOW_MS;
+      wasOff = false;
+    } else if (newWin) {
+      // Normalmente a janela anda de HEATER_WINDOW_MS em HEATER_WINDOW_MS; depois de um atraso grande, recomeça
+      winStart = now - winStart >= 2 * HEATER_WINDOW_MS ? now : winStart + HEATER_WINDOW_MS;
+    }
+    if (cmd.mode == MODE_MANUAL) {
+      // Manual: o novo valor vale na próxima janela; reduzir vale na hora
+      if (newWin || cmd.powerReq < heatOutPct) heatOutPct = cmd.powerReq;
+    } else if (newWin) {
+      float dtS = constrain((now - lastPid) / 1000.0f, 0.1f, 10.0f);
+      heatOutPct = preheatFullPower() ? 100 : pidStep(dtS);
+      lastPid = now;
+    }
   }
 
+  if (isnan(heatOutPct)) heatOutPct = 0;
   checkHeatResponse(now);
   if (faultLatched) heatOutPct = 0;
 
-  // PWM lento do SSR / MOC
-  uint32_t pos = now % HEATER_WINDOW_MS;
-  setHeater(heatOutPct > 0 && pos < heatOutPct * HEATER_WINDOW_MS / 100.0f);
+  // PWM lento do SSR / MOC (o MOC3043 só comuta na passagem por zero)
+  setHeater(heatOutPct > 0 && now - winStart < heatOutPct * HEATER_WINDOW_MS / 100.0f);
 }
 
 static void controlLoop() {
@@ -947,6 +1065,9 @@ static void controlLoop() {
     readThermo(bt);
     if (USE_ET) readThermo(et);
     checkOverTemp();
+    updateCoolHot(now);
+    if (bt.valid() && bt.badCount == 0) rorPush(now, bt.c);
+    else rorReset();
   }
 
 #if HW_POPPER
@@ -965,7 +1086,15 @@ static void controlLoop() {
   if (roasting && roastSeconds() >= ROAST_MAX_S) stopRoast("tempo máximo atingido");
   routineStep(now);
 
-  if (LOGGER_ONLY) {
+  if (otaActive) {
+    // Gravando firmware: tudo desligado (o motor desliga pelo motorUpdate, depois do MOC)
+    cmd.heatOn = false;
+    cmd.fanReq = 0;
+    heatOutPct = 0;
+    blockMsg = "Gravando firmware pelo Wi-Fi";
+    if (fanOut) setFan(0);
+    setHeater(false);
+  } else if (LOGGER_ONLY) {
     // Só registro: nada de travas nem saídas, só garante que tudo fica desligado
     cmd.heatOn = false;
     spNow = rt.sp;   // alvo da rotina aparece no gráfico como guia
@@ -981,104 +1110,270 @@ static void controlLoop() {
 #endif
   buzzerLoop();
 
+  // Um ponto por segundo. Depois de um atraso grande, ressincroniza em vez de gravar a rajada de
+  // pontos atrasados (que sairiam todos com o mesmo tempo e estragariam o RoR)
   if (roasting && now - roastLastLogMs >= 1000) {
-    roastLastLogMs += 1000;
-    logSample();
+    if (now - roastLastLogMs >= 3000) roastLastLogMs = now - (now - roastStartMs) % 1000;
+    else roastLastLogMs += 1000;
+    logSample(roastLastLogMs);
   }
 }
 
 // =================================================================
-// Web
+// Tarefa de controle: roda a cada CONTROL_PERIOD_MS com prioridade acima do servidor web e do
+// loop(), então a página, o Wi-Fi ou a flash não seguram mais a resistência ligada nem as travas.
+// É a única tarefa vigiada pelo watchdog.
+// =================================================================
+static void controlTask(void *) {
+  esp_task_wdt_add(NULL);
+  TickType_t last = xTaskGetTickCount();
+  for (;;) {
+    {
+      Lock l;
+      controlLoop();
+    }
+    esp_task_wdt_reset();
+    vTaskDelayUntil(&last, pdMS_TO_TICKS(CONTROL_PERIOD_MS));
+  }
+}
+
+// =================================================================
+// Gravação da última torra (/last.csv): feita aos poucos pelo loop(), fora do controle.
+// Grava em /last.tmp e só troca o arquivo no fim; se outra torra começar no meio, desiste.
+// =================================================================
+// saveRequested (declarado lá em cima) é pedido pelo stopRoast(), protegido pelo Lock
+static bool saverActive = false;     // só o loop() mexe
+
+static bool lastSaving() { return saveRequested || saverActive; }
+
+static void lastRoastSaver() {
+  static File f;
+  static uint32_t id = 0;
+  static uint16_t i = 0, n = 0;
+  if (otaActive) return;
+  if (!saverActive) {
+    uint16_t dur;
+    String profName;
+    {
+      Lock l;
+      if (!saveRequested) return;
+      id = roastId;
+      n = roastN;
+      i = 0;
+      dur = roastLog[n - 1].t;
+      profName = roastProfile;
+    }
+    f = LittleFS.open("/last.tmp", "w");
+    if (!f) {
+      Serial.println("[ERRO] não consegui gravar /last.tmp");
+      Lock l;
+      saveRequested = false;
+      return;
+    }
+    f.printf("#profile=%s\n#duration=%u\nt,bt,et,sp,heat,fan\n", profName.c_str(), dur);
+    saverActive = true;
+    Lock l;
+    saveRequested = false;
+    return;
+  }
+  String chunk;
+  chunk.reserve(2200);
+  bool abort;
+  {
+    Lock l;
+    abort = roastId != id;   // torra nova começou: o registro já foi sobrescrito
+    while (!abort && i < n && chunk.length() < 2048) appendLogRow(chunk, roastLog[i++]);
+  }
+  if (abort) {
+    f.close();
+    LittleFS.remove("/last.tmp");
+    saverActive = false;
+    Serial.println("[TORRA] gravação da última torra cancelada (torra nova)");
+    return;
+  }
+  f.print(chunk);
+  if (i < n) return;
+  f.close();
+  LittleFS.remove("/last.csv");
+  saverActive = false;
+  if (LittleFS.rename("/last.tmp", "/last.csv")) Serial.printf("[TORRA] %u pontos salvos em /last.csv\n", n);
+  else Serial.println("[ERRO] não consegui trocar /last.tmp por /last.csv");
+}
+
+// =================================================================
+// Web (ESPAsyncWebServer). Os handlers rodam na tarefa async_tcp, em paralelo com o controle:
+// todo acesso ao estado é feito com o Lock. Nenhum handler espera a rede.
 // =================================================================
 static String jsonStr(const String &s) { return "\"" + s + "\""; }   // nomes já vêm sem " e \ (cleanName)
 
-static String jsonNum(float v, int dec) { return isnan(v) ? String("null") : String(v, dec); }
+// JSON montado direto numa String já reservada (sem Strings temporárias a cada campo)
+struct Json {
+  String s;
+  bool first = true;
+  Json() {
+    s.reserve(1600);
+    s = '{';
+  }
+  void key(const char *k) {
+    if (!first) s += ',';
+    first = false;
+    s += '"';
+    s += k;
+    s += "\":";
+  }
+  void num(const char *k, float v, int dec) {
+    key(k);
+    if (isnan(v)) { s += "null"; return; }
+    char b[24];
+    snprintf(b, sizeof b, "%.*f", dec, v);
+    s += b;
+  }
+  void num(const char *k, long v) { key(k); s += v; }
+  void boolean(const char *k, bool v) { key(k); s += v ? "true" : "false"; }
+  void str(const char *k, const char *v) { key(k); s += '"'; s += v; s += '"'; }
+  void obj(const char *k) { key(k); s += '{'; first = true; }
+  void end() { s += '}'; first = false; }
+};
 
-static void appendTemp(String &s, const char *key, const Thermo &t) {
-  s += '"'; s += key; s += "\":";
-  s += jsonNum(t.valid() ? t.c : NAN, 2);
-  s += ",\""; s += key; s += "_err\":\""; s += thermoFaultStr(t); s += "\",";
+static void appendTemp(Json &j, const char *key, const Thermo &t) {
+  j.num(key, t.valid() ? t.c : NAN, 2);
+  char k[16];
+  snprintf(k, sizeof k, "%s_err", key);
+  j.str(k, thermoFaultStr(t));
 }
 
 static const char *modeName(Mode m) {
   return m == MODE_AUTO ? "auto" : m == MODE_PROFILE ? "profile" : m == MODE_ROUTINE ? "routine" : "manual";
 }
 
-static void handleState() {
-  lastClientMs = millis();
-  String s = "{";
-  appendTemp(s, "bt", bt);
-  appendTemp(s, "et", et);
-  s += "\"et_on\":" + String(USE_ET ? "true" : "false");
-  s += ",\"fan_req\":" + String(cmd.fanReq);
-  s += ",\"fan\":" + String(fanOut);
-  s += ",\"zc_hz\":" + String(zcHz, 1);
-  s += ",\"motor\":" + String(HW_POPPER ? "true" : "false");   // fan liga/desliga (motor 24 V)
-#if HW_POPPER
-  s += ",\"vmot\":" + String(vmotV, 1);
-#endif
-  s += ",\"heat_on\":" + String(cmd.heatOn ? "true" : "false");
-  s += ",\"mode\":\"" + String(modeName(cmd.mode)) + "\"";
-  s += ",\"power_req\":" + String(cmd.powerReq);
-  s += ",\"sp\":" + String(cmd.setpoint, 1);
-  s += ",\"sp_now\":" + jsonNum(spNow, 1);
-  s += ",\"heat\":" + String(heatOutPct, 1);
-  s += ",\"ssr\":" + String(heaterPin ? "true" : "false");
-  s += ",\"cooling\":" + String(coolingRequired() ? "true" : "false");
-  s += ",\"block\":\"" + String(blockMsg ? blockMsg : "") + "\"";
-  s += ",\"fault\":\"" + (faultLatched ? faultMsg : String()) + "\"";
-  s += ",\"fan_min\":" + String(FAN_MIN_PCT_FOR_HEAT);
-  s += ",\"bt_max\":" + String(BT_MAX_C - 10, 0);
-  s += ",\"roasting\":" + String(roasting ? "true" : "false");
-  s += ",\"roast_t\":" + String(roastSeconds());
-  s += ",\"roast_n\":" + String(roastN);
-  s += ",\"roast_id\":" + String(roastId);
-  s += ",\"prof_id\":" + jsonStr(prof.id);
-  s += ",\"prof_name\":" + jsonStr(prof.name);
-  s += ",\"prof_done\":" + String(profileDone ? "true" : "false");
-  s += ",\"logger\":" + String(LOGGER_ONLY ? "true" : "false");
-  s += ",\"rt\":{\"ph\":\"" + String(phaseName(rt.ph)) + "\"";
-  s += ",\"t\":" + String((millis() - rt.phaseMs) / 1000);
-  s += ",\"sp\":" + jsonNum(rt.sp, 1);
-  s += ",\"tp\":" + String(rt.tp ? "true" : "false");
-  s += ",\"tp_t\":" + String(rt.tpS);
-  s += ",\"alert\":" + jsonStr(rt.alert);
-  s += ",\"aid\":" + String(rt.alertId);
-  s += ",\"preheat\":" + String(rcfg.preheat, 1);
-  s += ",\"ror\":" + String(rcfg.ror, 1);
-  s += ",\"final\":" + String(rcfg.final_, 1);
-  s += ",\"cool\":" + String(rcfg.coolEnd, 1);
-  s += ",\"drop\":" + String(rcfg.drop, 1);
-  s += ",\"fan\":" + String(rcfg.fan);
-  s += ",\"fan_cool\":" + String(rcfg.fanCool);
-  s += ",\"prof\":" + jsonStr(routineProfileName());
-  s += "}";
-  s += ",\"uptime\":" + String(millis() / 1000);
-  s += "}";
-  server.send(200, "application/json", s);
+// ---------------- Diagnóstico do Wi-Fi e do chip ----------------
+static float chipC = NAN;   // temperatura interna do chip (atualizada pelo loop() a cada 1 s, com o Lock)
+
+// Sinal (dBm) do aparelho mais fraco conectado na rede própria (0 = nenhum) e quantos são
+static int apStaRssi(int *count) {
+  wifi_sta_list_t l;
+  *count = 0;
+  if (esp_wifi_ap_get_sta_list(&l) != ESP_OK || !l.num) return 0;
+  int m = 0;
+  for (int i = 0; i < l.num; i++)
+    if (!i || l.sta[i].rssi < m) m = l.sta[i].rssi;
+  *count = l.num;
+  return m;
 }
 
-static void handleCmd() {
+static String stateJson() {   // chamar com o Lock
+  Json j;
+  appendTemp(j, "bt", bt);
+  appendTemp(j, "et", et);
+  j.boolean("et_on", USE_ET);
+  j.num("fan_req", (long)cmd.fanReq);
+  j.num("fan", (long)fanOut);
+  j.num("zc_hz", zcHz, 1);
+  j.boolean("motor", HW_POPPER);   // fan liga/desliga (motor 24 V)
+#if HW_POPPER
+  j.num("vmot", vmotV, 1);
+#endif
+  j.boolean("heat_on", cmd.heatOn);
+  j.str("mode", modeName(cmd.mode));
+  j.num("power_req", (long)cmd.powerReq);
+  j.num("sp", cmd.setpoint, 1);
+  j.num("sp_now", spNow, 1);
+  j.num("heat", heatOutPct, 1);
+  j.boolean("ssr", heaterPin);
+  j.boolean("cooling", coolingRequired());
+  j.str("block", blockMsg ? blockMsg : "");
+  j.str("fault", faultLatched ? faultMsg.c_str() : "");
+  j.num("fan_min", (long)FAN_MIN_PCT_FOR_HEAT);
+  j.num("bt_max", BT_MAX_C - 10, 0);
+  j.boolean("roasting", roasting);
+  j.num("roast_t", (long)roastSeconds());
+  j.num("roast_n", (long)roastN);
+  j.num("roast_id", (long)roastId);
+  j.str("prof_id", prof.id.c_str());
+  j.str("prof_name", prof.name.c_str());
+  j.boolean("prof_done", profileDone);
+  j.boolean("logger", LOGGER_ONLY);
+  j.boolean("saving", lastSaving());
+  j.obj("rt");
+  j.str("ph", phaseName(rt.ph));
+  j.num("t", (long)((millis() - rt.phaseMs) / 1000));
+  j.num("sp", rt.sp, 1);
+  j.boolean("tp", rt.tp);
+  j.num("ror_now", rorNow, 1);
+  j.num("tp_t", (long)rt.tpS);
+  j.str("alert", rt.alert.c_str());
+  j.num("aid", (long)rt.alertId);
+  j.num("preheat", rcfg.preheat, 1);
+  j.num("ror", rcfg.ror, 1);
+  j.num("final", rcfg.final_, 1);
+  j.num("cool", rcfg.coolEnd, 1);
+  j.num("drop", rcfg.drop, 1);
+  j.num("fan", (long)rcfg.fan);
+  j.num("fan_cool", (long)rcfg.fanCool);
+  j.str("prof", routineProfileName().c_str());
+  j.end();
+  j.num("uptime", (long)(millis() / 1000));
+  j.num("heap", (long)ESP.getFreeHeap());          // diagnóstico
+  j.num("heap_max", (long)ESP.getMaxAllocHeap());
+  j.num("rssi", (long)WiFi.RSSI());               // sinal da rede cadastrada (modo estação)
+  int nSta;
+  int staRssi = apStaRssi(&nSta);
+  j.num("ap_sta", (long)nSta);                     // aparelhos na rede própria
+  j.num("ap_rssi", (long)staRssi);                 // sinal do mais fraco deles, visto pela placa
+  j.num("ch", (long)WiFi.channel());
+  j.num("chip_c", chipC, 1);
+#if HW_POPPER
+  j.num("vmot_mv", (long)vmotPinMv);
+#endif
+  j.s += '}';
+  return j.s;
+}
+
+static void sendState(AsyncWebServerRequest *r) {
+  String s;
+  {
+    Lock l;
+    s = stateJson();
+  }
+  r->send(200, "application/json", s);
+}
+
+static bool rejectDuringOta(AsyncWebServerRequest *r) {
+  if (!otaActive) return false;
+  r->send(409, "text/plain", "Gravando firmware novo pelo Wi-Fi");
+  return true;
+}
+
+static void handleState(AsyncWebServerRequest *r) {
+  {
+    Lock l;
+    lastClientMs = millis();
+  }
+  sendState(r);
+}
+
+static void handleCmd(AsyncWebServerRequest *r) {
+  if (rejectDuringOta(r)) return;
+  Lock l;
   lastClientMs = millis();
-  if (LOGGER_ONLY && (server.hasArg("heat") || server.hasArg("fan") || server.hasArg("mode") || server.hasArg("power"))) {
-    server.send(409, "text/plain", "Modo só registro (LOGGER_ONLY): fan e resistência desativadas no firmware");
+  if (LOGGER_ONLY && (r->hasArg("heat") || r->hasArg("fan") || r->hasArg("mode") || r->hasArg("power"))) {
+    r->send(409, "text/plain", "Modo só registro (LOGGER_ONLY): fan e resistência desativadas no firmware");
     return;
   }
-  if (routineActive() && (server.hasArg("fan") || server.hasArg("mode") || server.hasArg("power") ||
-                          server.arg("heat") == "1")) {
-    server.send(409, "text/plain", "Rotina em andamento: use os botões da rotina (ou Cancelar)");
+  if (routineActive() && (r->hasArg("fan") || r->hasArg("mode") || r->hasArg("power") || r->arg("heat") == "1")) {
+    r->send(409, "text/plain", "Rotina em andamento: use os botões da rotina (ou Cancelar)");
     return;
   }
   bool profileRunning = cmd.mode == MODE_PROFILE && roasting;
-  if (server.hasArg("fan") && !profileRunning) cmd.fanReq = constrain(server.arg("fan").toInt(), 0, 100);
-  if (server.hasArg("power")) cmd.powerReq = constrain(server.arg("power").toInt(), 0, 100);
-  if (server.hasArg("sp")) cmd.setpoint = constrain(server.arg("sp").toFloat(), 0.0f, BT_MAX_C - 10);
-  if (server.hasArg("mode")) {
-    String a = server.arg("mode");
+  if (r->hasArg("fan") && !profileRunning) cmd.fanReq = constrain(r->arg("fan").toInt(), 0, 100);
+  if (r->hasArg("power")) cmd.powerReq = constrain(r->arg("power").toInt(), 0, 100);
+  if (r->hasArg("sp")) cmd.setpoint = constrain(r->arg("sp").toFloat(), 0.0f, BT_MAX_C - 10);
+  if (r->hasArg("mode")) {
+    const String &a = r->arg("mode");
     Mode m = a == "auto" ? MODE_AUTO : a == "profile" ? MODE_PROFILE : MODE_MANUAL;
     if (m != cmd.mode) {
       if (m == MODE_PROFILE && roasting) {
-        server.send(409, "text/plain", "Finalize a torra atual antes de mudar para o modo perfil");
+        r->send(409, "text/plain", "Finalize a torra atual antes de mudar para o modo perfil");
         return;
       }
       cmd.mode = m;
@@ -1086,108 +1381,158 @@ static void handleCmd() {
       pidLastInput = NAN;
     }
   }
-  if (server.hasArg("heat")) {
-    bool want = server.arg("heat") == "1";
+  if (r->hasArg("heat")) {
+    bool want = r->arg("heat") == "1";
     if (want) {
       bool disarm;
       const char *why = heatBlockReason(&disarm);
       if (why && disarm) {   // recusa armar se alguma trava "dura" estiver ativa
-        server.send(409, "text/plain", why);
+        r->send(409, "text/plain", why);
         return;
       }
     }
     cmd.heatOn = want;
   }
-  handleState();
+  sendState(r);
 }
 
-static void handleStop() {
-  cmd.heatOn = false;
-  cmd.powerReq = 0;
-  setHeater(false);
+static void handleStop(AsyncWebServerRequest *r) {
+  {
+    Lock l;
+    cmd.heatOn = false;
+    cmd.powerReq = 0;
+    heatOutPct = 0;
+    setHeater(false);
+  }
   Serial.println("[PARADA] resistência desligada pelo usuário");
-  handleState();
+  sendState(r);
 }
 
-static void handleReset() {
+static void handleReset(AsyncWebServerRequest *r) {
+  Lock l;
   bool hot = (bt.valid() && bt.c > BT_MAX_C) || (et.valid() && et.c > ET_MAX_C);
   if (hot) {
-    server.send(409, "text/plain", "Ainda acima do limite, aguarde esfriar");
+    r->send(409, "text/plain", "Ainda acima do limite, aguarde esfriar");
     return;
   }
   faultLatched = false;
   faultMsg = "";
-  handleState();
+  sendState(r);
 }
 
-static void handleRoastStart() {
+static void handleRoastStart(AsyncWebServerRequest *r) {
+  if (rejectDuringOta(r)) return;
+  Lock l;
   lastClientMs = millis();
-  if (roasting) { server.send(409, "text/plain", "Já existe uma torra em andamento"); return; }
-  if (routineActive()) { server.send(409, "text/plain", "Rotina em andamento"); return; }
-  if (cmd.mode == MODE_PROFILE && prof.n < 2) { server.send(409, "text/plain", "Escolha um perfil com curva de BT antes de iniciar"); return; }
+  if (roasting) { r->send(409, "text/plain", "Já existe uma torra em andamento"); return; }
+  if (routineActive()) { r->send(409, "text/plain", "Rotina em andamento"); return; }
+  if (cmd.mode == MODE_PROFILE && prof.n < 2) { r->send(409, "text/plain", "Escolha um perfil com curva de BT antes de iniciar"); return; }
   startRoast();
-  handleState();
+  sendState(r);
 }
 
-static void handleRoastStop() {
-  if (rt.ph == PH_ROAST) rtToCool("Torra finalizada pelo usuário");   // continua registrando o resfriamento
-  else stopRoast("finalizada pelo usuário");
-  handleState();
+static void handleRoastStop(AsyncWebServerRequest *r) {
+  {
+    Lock l;
+    if (rt.ph == PH_ROAST) rtToCool("Torra finalizada pelo usuário");   // continua registrando o resfriamento
+    else stopRoast("finalizada pelo usuário");
+  }
+  sendState(r);
+}
+
+// Parâmetros da rotina vindos da página (só os presentes); nullptr = ok
+static const char *parseRoutineCfg(AsyncWebServerRequest *r, RoutineCfg &c) {
+  static char err[80];
+  auto num = [r](const char *k, float &v) { if (r->hasArg(k)) v = r->arg(k).toFloat(); };
+  auto pct = [r](const char *k, uint8_t &v) { if (r->hasArg(k)) v = constrain(r->arg(k).toInt(), 0, 100); };
+  num("preheat", c.preheat); num("ror", c.ror); num("final", c.final_); num("cool", c.coolEnd); num("drop", c.drop);
+  pct("fan", c.fan); pct("fan_cool", c.fanCool);
+  float tmax = BT_MAX_C - 10;
+  if (!(c.preheat >= 50 && c.preheat <= tmax)) snprintf(err, sizeof err, "Pré-aquecimento entre 50 e %.0f °C", tmax);
+  else if (!(c.ror >= 1 && c.ror <= 30)) snprintf(err, sizeof err, "RoR entre 1 e 30 °C/min");
+  else if (!(c.final_ >= 100 && c.final_ <= tmax)) snprintf(err, sizeof err, "Temperatura final entre 100 e %.0f °C", tmax);
+  else if (!(c.coolEnd >= 25 && c.coolEnd <= 100)) snprintf(err, sizeof err, "Fim do resfriamento entre 25 e 100 °C");
+  else if (!(c.drop >= 3 && c.drop <= 60)) snprintf(err, sizeof err, "Queda da carga entre 3 e 60 °C");
+  else if (c.fan < FAN_MIN_PCT_FOR_HEAT) snprintf(err, sizeof err, "Fan da torra precisa ser >= %d %%", FAN_MIN_PCT_FOR_HEAT);
+  else if (c.fanCool < COOLDOWN_FAN_PCT) snprintf(err, sizeof err, "Fan do resfriamento precisa ser >= %d %%", COOLDOWN_FAN_PCT);
+  else return nullptr;
+  return err;
 }
 
 // POST /api/routine  do=start|cfg|charge|end|abort  (+ parâmetros em start/cfg)
-static void handleRoutine() {
-  lastClientMs = millis();
-  String a = server.arg("do");
-  if (a == "start" || a == "cfg") {
-    RoutineCfg c = rcfg;
-    const char *e = parseRoutineCfg(c);
-    if (e) { server.send(400, "text/plain", e); return; }
-    rcfg = c;
-    saveRoutineCfg();
-    if (a == "start" && (e = routineStart())) { server.send(409, "text/plain", e); return; }
-  } else if (a == "charge") {
-    if (rt.ph != PH_PREHEAT && rt.ph != PH_READY) { server.send(409, "text/plain", "A rotina não está esperando o café"); return; }
-    rtCharge();
-  } else if (a == "end") {
-    if (rt.ph != PH_ROAST) { server.send(409, "text/plain", "Não há torra da rotina em andamento"); return; }
-    rtToCool("Torra finalizada pelo usuário");
-  } else if (a == "abort") {
-    if (routineActive()) rtCancel("Rotina cancelada pelo usuário");
-    else rt.ph = PH_OFF;   // "OK" depois do café pronto
-  } else {
-    server.send(400, "text/plain", "do inválido");
-    return;
-  }
-  handleState();
-}
-
-// Registro da torra atual em CSV (from = primeiro índice, para a página buscar só o que falta)
-static void handleRoastLog() {
-  uint32_t from = server.hasArg("from") ? server.arg("from").toInt() : 0;
-  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.send(200, "text/csv", "");
-  String chunk = "#id=" + String(roastId) + "\n#profile=" + roastProfile + "\n#from=" + String(from) + "\n";
-  for (uint32_t i = from; i < roastN; i++) {
-    appendLogRow(chunk, roastLog[i]);
-    if (chunk.length() > 2048) {
-      server.sendContent(chunk);
-      chunk = "";
+static void handleRoutine(AsyncWebServerRequest *r) {
+  if (rejectDuringOta(r)) return;
+  const String &a = r->arg("do");
+  bool save = false;
+  {
+    Lock l;
+    lastClientMs = millis();
+    if (a == "start" || a == "cfg") {
+      RoutineCfg c = rcfg;
+      const char *e = parseRoutineCfg(r, c);
+      if (e) { r->send(400, "text/plain", e); return; }
+      save = memcmp(&c, &rcfg, sizeof c) != 0;
+      rcfg = c;
+      if (a == "start" && (e = routineStart())) {
+        if (save) saveRoutineCfg();
+        r->send(409, "text/plain", e);
+        return;
+      }
+    } else if (a == "charge") {
+      if (rt.ph != PH_PREHEAT && rt.ph != PH_READY) { r->send(409, "text/plain", "A rotina não está esperando o café"); return; }
+      rtCharge();
+    } else if (a == "end") {
+      if (rt.ph != PH_ROAST) { r->send(409, "text/plain", "Não há torra da rotina em andamento"); return; }
+      rtToCool("Torra finalizada pelo usuário");
+    } else if (a == "abort") {
+      if (routineActive()) rtCancel("Rotina cancelada pelo usuário");
+      else rt.ph = PH_OFF;   // "OK" depois do café pronto
+    } else {
+      r->send(400, "text/plain", "do inválido");
+      return;
     }
   }
-  server.sendContent(chunk);
-  server.sendContent("");
+  if (save) saveRoutineCfg();   // fora do Lock: a gravação na flash não segura o controle
+  sendState(r);
 }
 
-static void handleLastRoast() {
-  File f = LittleFS.open("/last.csv", "r");
-  if (!f) { server.send(404, "text/plain", "Nenhuma torra salva ainda"); return; }
-  if (server.hasArg("dl")) server.sendHeader("Content-Disposition", "attachment; filename=ultima-torra.csv");
-  server.streamFile(f, "text/csv");
+// Registro da torra atual em CSV, em blocos de ROAST_LOG_CHUNK linhas (from = primeiro índice;
+// "#more=1" avisa a página que ainda tem mais, e ela pede o resto em seguida)
+static void handleRoastLog(AsyncWebServerRequest *r) {
+  uint32_t from = r->hasArg("from") ? r->arg("from").toInt() : 0;
+  String s;
+  {
+    Lock l;
+    uint32_t to = min<uint32_t>(roastN, from + ROAST_LOG_CHUNK);
+    s.reserve(80 + roastProfile.length() + (to > from ? (to - from) * 30 : 0));
+    s += "#id="; s += roastId;
+    s += "\n#profile="; s += roastProfile;
+    s += "\n#from="; s += from;
+    s += "\n#more="; s += to < roastN ? '1' : '0';
+    s += '\n';
+    for (uint32_t i = from; i < to; i++) appendLogRow(s, roastLog[i]);
+  }
+  r->send(200, "text/csv", s);
 }
 
-static void handleProfiles() {
-  String s = "{\"active\":" + jsonStr(prof.id) + ",\"items\":[";
+static void handleLastRoast(AsyncWebServerRequest *r) {
+  if (rejectDuringOta(r)) return;
+  if (!LittleFS.exists("/last.csv")) { r->send(404, "text/plain", "Nenhuma torra salva ainda"); return; }
+  AsyncWebServerResponse *res = r->beginResponse(LittleFS, "/last.csv", "text/csv");
+  if (r->hasArg("dl")) res->addHeader("Content-Disposition", "attachment; filename=ultima-torra.csv");
+  r->send(res);
+}
+
+static void handleProfiles(AsyncWebServerRequest *r) {
+  if (rejectDuringOta(r)) return;
+  String active;
+  {
+    Lock l;
+    active = prof.id;
+  }
+  String s;
+  s.reserve(256);
+  s = "{\"active\":" + jsonStr(active) + ",\"items\":[";
   File dir = LittleFS.open("/p");
   bool first = true;
   for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
@@ -1201,15 +1546,14 @@ static void handleProfiles() {
     s += "{\"id\":" + jsonStr(id) + ",\"name\":" + jsonStr(name) + "}";
   }
   s += "]}";
-  server.send(200, "application/json", s);
+  r->send(200, "application/json", s);
 }
 
-static void handleProfileGet() {
-  String id = server.arg("id");
-  File f;
-  if (validId(id)) f = LittleFS.open(profPath(id), "r");
-  if (!f) { server.send(404, "text/plain", "Perfil não encontrado"); return; }
-  server.streamFile(f, "text/plain");
+static void handleProfileGet(AsyncWebServerRequest *r) {
+  if (rejectDuringOta(r)) return;
+  const String &id = r->arg("id");
+  if (!validId(id) || !LittleFS.exists(profPath(id))) { r->send(404, "text/plain", "Perfil não encontrado"); return; }
+  r->send(LittleFS, profPath(id), "text/plain");
 }
 
 static uint32_t countProfiles() {
@@ -1219,68 +1563,116 @@ static uint32_t countProfiles() {
   return n;
 }
 
-static void handleProfileSave() {
+static void handleProfileSave(AsyncWebServerRequest *r) {
+  if (rejectDuringOta(r)) return;
   Profile p;
   String err;
-  if (!parseProfile(server.arg("data"), p, err)) { server.send(400, "text/plain", err); return; }
-  p.name = cleanName(server.arg("name"));
-  if (!p.name.length()) { server.send(400, "text/plain", "Dê um nome ao perfil"); return; }
+  if (!parseProfile(r->arg("data"), p, err)) { r->send(400, "text/plain", err); return; }
+  p.name = cleanName(r->arg("name"));
+  if (!p.name.length()) { r->send(400, "text/plain", "Dê um nome ao perfil"); return; }
   p.id = slugify(p.name);
   bool exists = LittleFS.exists(profPath(p.id));
   if (!exists && countProfiles() >= PROFILE_MAX_FILES) {
-    server.send(409, "text/plain", "Limite de " + String(PROFILE_MAX_FILES) + " perfis atingido, exclua algum");
+    r->send(409, "text/plain", "Limite de " + String(PROFILE_MAX_FILES) + " perfis atingido, exclua algum");
     return;
   }
-  bool isActive = prof.id.length() && prof.id == p.id;
-  if (isActive && roasting && cmd.mode == MODE_PROFILE) {
-    server.send(409, "text/plain", "Este perfil está sendo usado na torra atual");
-    return;
-  }
-  File f = LittleFS.open(profPath(p.id), "w");
-  if (!f) { server.send(500, "text/plain", "Falha ao gravar na flash"); return; }
-  f.print(profileToText(p));
-  f.close();
-  if (isActive) prof = p;
-  server.send(200, "application/json", "{\"id\":" + jsonStr(p.id) + "}");
-}
-
-static void handleProfileDelete() {
-  String id = server.arg("id");
-  if (!validId(id) || !LittleFS.exists(profPath(id))) { server.send(404, "text/plain", "Perfil não encontrado"); return; }
-  if (prof.id.length() && prof.id == id) {
-    if (roasting && cmd.mode == MODE_PROFILE) {
-      server.send(409, "text/plain", "Este perfil está sendo usado na torra atual");
+  bool isActive;
+  {
+    Lock l;
+    isActive = prof.id.length() && prof.id == p.id;
+    if (isActive && roasting && cmd.mode == MODE_PROFILE) {
+      r->send(409, "text/plain", "Este perfil está sendo usado na torra atual");
       return;
     }
-    prof = Profile();
-    LittleFS.remove("/active.txt");
   }
-  LittleFS.remove(profPath(id));
-  handleProfiles();
+  File f = LittleFS.open(profPath(p.id), "w");
+  if (!f) { r->send(500, "text/plain", "Falha ao gravar na flash"); return; }
+  f.print(profileToText(p));
+  f.close();
+  if (isActive) {
+    Lock l;
+    prof = p;
+  }
+  r->send(200, "application/json", "{\"id\":" + jsonStr(p.id) + "}");
 }
 
-static void handleProfileUse() {
-  String id = server.arg("id");
-  if (roasting && cmd.mode == MODE_PROFILE) {
-    server.send(409, "text/plain", "Finalize a torra antes de trocar de perfil");
-    return;
+static void handleProfileDelete(AsyncWebServerRequest *r) {
+  if (rejectDuringOta(r)) return;
+  const String &id = r->arg("id");
+  if (!validId(id) || !LittleFS.exists(profPath(id))) { r->send(404, "text/plain", "Perfil não encontrado"); return; }
+  bool wasActive = false;
+  {
+    Lock l;
+    if (prof.id.length() && prof.id == id) {
+      if (roasting && cmd.mode == MODE_PROFILE) {
+        r->send(409, "text/plain", "Este perfil está sendo usado na torra atual");
+        return;
+      }
+      prof = Profile();
+      wasActive = true;
+    }
+  }
+  if (wasActive) LittleFS.remove("/active.txt");
+  LittleFS.remove(profPath(id));
+  handleProfiles(r);
+}
+
+static void handleProfileUse(AsyncWebServerRequest *r) {
+  if (rejectDuringOta(r)) return;
+  const String &id = r->arg("id");
+  {
+    Lock l;
+    if (roasting && cmd.mode == MODE_PROFILE) {
+      r->send(409, "text/plain", "Finalize a torra antes de trocar de perfil");
+      return;
+    }
   }
   Profile p;
-  if (!validId(id) || !loadProfileFile(id, p)) { server.send(404, "text/plain", "Perfil não encontrado ou inválido"); return; }
-  prof = p;
+  if (!validId(id) || !loadProfileFile(id, p)) { r->send(404, "text/plain", "Perfil não encontrado ou inválido"); return; }
+  bool changed;
+  {
+    Lock l;
+    prof = p;
+    changed = applyProfileToRoutine();
+  }
   File f = LittleFS.open("/active.txt", "w");
   if (f) { f.print(id); f.close(); }
-  if (applyProfileToRoutine()) saveRoutineCfg();
-  handleState();
+  if (changed) saveRoutineCfg();
+  sendState(r);
 }
 
+// Página: guardada já em gzip (scripts/gzip_page.py) e revalidada pelo ETag (resposta 304, vazia)
+static void handleRoot(AsyncWebServerRequest *r) {
+  if (r->hasHeader("If-None-Match") && r->getHeader("If-None-Match")->value() == INDEX_HTML_ETAG) {
+    r->send(304);
+    return;
+  }
+  AsyncWebServerResponse *res = r->beginResponse(200, "text/html", INDEX_HTML_GZ, INDEX_HTML_GZ_LEN);
+  res->addHeader("Content-Encoding", "gzip");
+  res->addHeader("ETag", INDEX_HTML_ETAG);
+  res->addHeader("Cache-Control", "no-cache");
+  r->send(res);
+}
+
+// =================================================================
+// Wi-Fi (só o loop() mexe)
+// =================================================================
 static bool apOn = false;
 static uint32_t wifiLostMs = 0, wifiRetryMs = 0;
 
+// Depois de cada troca de modo: sem economia de energia (o rádio dormindo entre os beacons
+// atrasava cada requisição em 100-300 ms) e potência menor (a antena do SuperMini conecta
+// melhor assim; veja WIFI_TX_POWER em config.h)
+static void wifiTune() {
+  WiFi.setSleep(false);
+  if (WIFI_TX_POWER) WiFi.setTxPower((wifi_power_t)WIFI_TX_POWER);
+}
+
 static void staBegin() {
   if (strlen(WIFI_EAP_USER)) {
-#if CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT
+#if CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT || ESP_ARDUINO_VERSION_MAJOR < 3
     // WPA2-Enterprise (PEAP/TTLS + MSCHAPv2). Sem certificado da CA: o servidor não é verificado.
+    // No core 2.x o suporte vem sempre compilado (não existe o CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT).
     wpa2_auth_method_t method = strcasecmp(WIFI_EAP_METHOD, "TTLS") == 0 ? WPA2_AUTH_TTLS : WPA2_AUTH_PEAP;
     const char *identity = strlen(WIFI_EAP_IDENTITY) ? WIFI_EAP_IDENTITY : WIFI_EAP_USER;
     WiFi.begin(WIFI_SSID, method, identity, WIFI_EAP_USER, WIFI_PASS);
@@ -1296,7 +1688,8 @@ static void staBegin() {
 }
 
 static void logStaIp() {
-  Serial.printf("Wi-Fi: http://%s  ou  http://%s.local\n", WiFi.localIP().toString().c_str(), HOSTNAME);
+  Serial.printf("Wi-Fi: http://%s  ou  http://%s.local  (sinal %d dBm)\n", WiFi.localIP().toString().c_str(), HOSTNAME,
+                (int)WiFi.RSSI());
 }
 
 // Sobe a rede própria. A estação fica parada (sem reconexão automática), porque enquanto ela procura
@@ -1305,7 +1698,8 @@ static void startAP() {
   WiFi.setAutoReconnect(false);
   if (strlen(WIFI_SSID)) WiFi.disconnect();
   WiFi.mode(strlen(WIFI_SSID) ? WIFI_AP_STA : WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASS);
+  WiFi.softAP(AP_SSID, AP_PASS, WIFI_AP_CHANNEL);
+  wifiTune();
   apOn = true;
   wifiRetryMs = millis();
   Serial.printf("AP \"%s\" (senha %s) -> http://%s\n", AP_SSID, AP_PASS, WiFi.softAPIP().toString().c_str());
@@ -1314,6 +1708,7 @@ static void startAP() {
 static void stopAP() {
   WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_STA);
+  wifiTune();
   WiFi.setAutoReconnect(true);
   apOn = false;
   Serial.println("De volta na rede cadastrada, AP desligado");
@@ -1321,9 +1716,23 @@ static void stopAP() {
 }
 
 static void setupWifi() {
+  WiFi.persistent(false);   // as trocas de modo não precisam ir para a flash (NVS)
+  // Registro no serial de quem entra e sai da rede própria (diagnóstico de quedas)
+  WiFi.onEvent([](arduino_event_id_t ev, arduino_event_info_t info) {
+    if (ev == ARDUINO_EVENT_WIFI_AP_STACONNECTED)
+      Serial.printf("[WIFI] %lus aparelho ..:%02X:%02X entrou na rede própria\n", millis() / 1000,
+                    info.wifi_ap_staconnected.mac[4], info.wifi_ap_staconnected.mac[5]);
+    else if (ev == ARDUINO_EVENT_WIFI_AP_STADISCONNECTED)
+      Serial.printf("[WIFI] %lus aparelho ..:%02X:%02X saiu da rede própria\n", millis() / 1000,
+                    info.wifi_ap_stadisconnected.mac[4], info.wifi_ap_stadisconnected.mac[5]);
+    else if (ev == ARDUINO_EVENT_WIFI_STA_DISCONNECTED)
+      Serial.printf("[WIFI] %lus desconectado da rede cadastrada (motivo %u)\n", millis() / 1000,
+                    info.wifi_sta_disconnected.reason);
+  });
   WiFi.setHostname(HOSTNAME);
   if (strlen(WIFI_SSID)) {
     WiFi.mode(WIFI_STA);
+    wifiTune();
     staBegin();
     uint32_t t0 = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - t0 < WIFI_CONNECT_MS) {
@@ -1338,7 +1747,7 @@ static void setupWifi() {
   MDNS.begin(HOSTNAME);   // vale na rede cadastrada e no AP
 }
 
-// Chamada a cada volta do loop: sobe o AP se a rede cadastrada sumir e desliga quando ela voltar.
+// Chamada pelo loop() a cada WIFI_LOOP_MS: sobe o AP se a rede cadastrada sumir e desliga quando ela voltar.
 static void wifiLoop() {
   if (!strlen(WIFI_SSID)) return;   // só AP
   uint32_t now = millis();
@@ -1361,12 +1770,14 @@ static void wifiLoop() {
 }
 
 // =================================================================
-// Gravação pelo Wi-Fi (ArduinoOTA). Só escuta com o torrador parado: a gravação trava o loop
-// por vários segundos, então nada pode estar aquecendo, girando ou registrando.
+// Gravação pelo Wi-Fi (ArduinoOTA). Só escuta com o torrador parado. A gravação roda no loop() e o
+// trava por vários segundos; a tarefa de controle continua, com tudo forçado a desligado (otaActive).
 // =================================================================
 #if OTA_ENABLED
 static bool otaIdle() {
-  return !roasting && !routineActive() && !cmd.heatOn && !heaterPin && fanOut == 0 && !coolingRequired()
+  Lock l;
+  return !roasting && !routineActive() && !cmd.heatOn && !heaterPin && fanOut == 0 && !coolingRequired() &&
+         !lastSaving()
 #if HW_POPPER
          && !motorPin   // o K1 só abre MOTOR_OFF_DELAY_MS depois do MOC
 #endif
@@ -1378,13 +1789,17 @@ static void setupOta() {
   ArduinoOTA.setPassword(OTA_PASS);
   ArduinoOTA.setMdnsEnabled(false);   // o MDNS.begin() já é feito em setupWifi()
   ArduinoOTA.onStart([] {
-    cmd.heatOn = false;
-    cmd.fanReq = 0;
-    setHeater(false);
-    setFan(0);
+    {
+      Lock l;
+      otaActive = true;   // a tarefa de controle mantém tudo desligado e a página recusa comandos
+      cmd.heatOn = false;
+      cmd.fanReq = 0;
+      setHeater(false);
+      setFan(0);
 #if HW_POPPER
-    writeMotor(false);   // otaIdle() garante que já estava parado
+      writeMotor(false);   // otaIdle() garante que já estava parado
 #endif
+    }
     LittleFS.end();
     Serial.println("[OTA] gravando firmware novo pelo Wi-Fi");
   });
@@ -1406,12 +1821,10 @@ static void setupOta() {
 }
 
 static void otaLoop() {
-  if (!otaIdle()) return;
-  // A autenticação (PBKDF2-SHA256) leva vários segundos no C3 e a gravação também trava o loop:
-  // o watchdog é suspenso só aqui, com tudo desligado (otaIdle)
-  esp_task_wdt_delete(NULL);
-  ArduinoOTA.handle();
-  esp_task_wdt_add(NULL);
+  static uint32_t last = 0;
+  if (millis() - last < OTA_LOOP_MS) return;   // cada handle() aloca 1,5 KB para ler o UDP
+  last = millis();
+  if (otaIdle()) ArduinoOTA.handle();
 }
 #endif
 
@@ -1421,6 +1834,7 @@ static void setupStorage() {
     return;
   }
   if (!LittleFS.exists("/p")) LittleFS.mkdir("/p");
+  LittleFS.remove("/last.tmp");   // gravação interrompida por um reinício
   loadRoutineCfg();
   File f = LittleFS.open("/active.txt", "r");
   if (f) {
@@ -1432,6 +1846,31 @@ static void setupStorage() {
       Serial.printf("Perfil ativo: %s\n", prof.name.c_str());
     }
   }
+}
+
+// Linha de status no serial, 1 vez por segundo (montada inteira e enviada de uma vez)
+static void logStatus() {
+  char b[260];
+  int n;
+  int nSta, staRssi = apStaRssi(&nSta);
+  {
+    Lock l;
+    chipC = temperatureRead();   // com o Lock: o sensor divide o conversor com a leitura do VMOT
+    if (USE_ET) n = snprintf(b, sizeof b, "BT %6.1f  ET %6.1f  ", bt.c, et.c);
+    else n = snprintf(b, sizeof b, "BT %6.1f  ", bt.c);
+    if (!bt.valid()) n += snprintf(b + n, sizeof b - n, "(BT: %s, bruto 0x%08lX)  ", thermoFaultStr(bt), (unsigned long)bt.raw);
+    if (routineActive()) n += snprintf(b + n, sizeof b - n, "[%s alvo %.1f] ", phaseName(rt.ph), rt.sp);
+    if (LOGGER_ONLY) snprintf(b + n, sizeof b - n, "%s", roasting ? "[torra]" : "");
+#if HW_POPPER
+    else snprintf(b + n, sizeof b - n, "motor %s  VMOT %4.1f V (%lu mV)  heat %5.1f%%  chip %.0f C  AP %d/%d dBm  heap %u  %s%s",
+                  motorPin ? "ON " : "off", vmotV, (unsigned long)vmotPinMv, heatOutPct, chipC, nSta, staRssi,
+                  (unsigned)ESP.getFreeHeap(), roasting ? "[torra] " : "", blockMsg ? blockMsg : "");
+#else
+    else snprintf(b + n, sizeof b - n, "fan %3u%%  ZC %5.1f Hz  heat %5.1f%%  %s%s", fanOut, zcHz, heatOutPct,
+                  roasting ? "[torra] " : "", blockMsg ? blockMsg : "");
+#endif
+  }
+  Serial.println(b);
 }
 
 // =================================================================
@@ -1449,15 +1888,20 @@ void setup() {
   }
   pinMode(PIN_BUZZER, OUTPUT);
   digitalWrite(PIN_BUZZER, LOW);
-  analogSetPinAttenuation(PIN_VMOT, ADC_11db);
+  vmotAdcInit();
 #else
   pinMode(PIN_FAN_GATE, OUTPUT);
   digitalWrite(PIN_FAN_GATE, LOW);
 #endif
 
   Serial.begin(115200);
+#if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+  // Serial pela USB nativa: com o cabo num PC sem o monitor aberto, cada escrita esperaria 100 ms.
+  // Não usar 0 (no core 2.0.17 o 0 pode travar a escrita para sempre).
+  Serial.setTxTimeoutMs(10);
+#endif
   delay(200);
-  Serial.println("\n=== Torrador v0.3 ===");
+  Serial.println("\n=== Torrador v0.4 ===");
   if (LOGGER_ONLY) Serial.println("MODO SÓ REGISTRO (LOGGER_ONLY): fan e resistência desativadas");
 
   pinMode(PIN_TC_CS_BT, OUTPUT);
@@ -1485,13 +1929,28 @@ void setup() {
   if (!LOGGER_ONLY) attachInterrupt(digitalPinToInterrupt(PIN_ZC), onZeroCross, RISING);
 #endif
 
+  gLock = xSemaphoreCreateRecursiveMutex();
   setupStorage();
+
+  // Watchdog: se a tarefa de controle travar, o chip reinicia e as saídas voltam a LOW
+#if ESP_IDF_VERSION_MAJOR >= 5
+  esp_task_wdt_config_t wdt = {};
+  wdt.timeout_ms = WDT_TIMEOUT_S * 1000;
+  wdt.trigger_panic = true;
+  if (esp_task_wdt_reconfigure(&wdt) != ESP_OK) esp_task_wdt_init(&wdt);
+#else
+  esp_task_wdt_init(WDT_TIMEOUT_S, true);   // no IDF 4.4, com o TWDT já iniciado, só reconfigura
+#endif
+  // O controle começa antes do Wi-Fi (que pode levar até WIFI_CONNECT_MS no boot)
+  xTaskCreate(controlTask, "control", CONTROL_TASK_STACK, nullptr, CONTROL_TASK_PRIO, nullptr);
+
   setupWifi();
 #if OTA_ENABLED
   setupOta();
 #endif
 
-  server.on("/", HTTP_GET, [] { server.send_P(200, "text/html", INDEX_HTML); });
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/favicon.ico", HTTP_GET, [](AsyncWebServerRequest *r) { r->send(204); });
   server.on("/api/state", HTTP_GET, handleState);
   server.on("/api/cmd", HTTP_POST, handleCmd);
   server.on("/api/stop", HTTP_POST, handleStop);
@@ -1506,45 +1965,26 @@ void setup() {
   server.on("/api/profile/save", HTTP_POST, handleProfileSave);
   server.on("/api/profile/delete", HTTP_POST, handleProfileDelete);
   server.on("/api/profile/use", HTTP_POST, handleProfileUse);
-  server.onNotFound([] { server.send(404, "text/plain", "404"); });
+  server.onNotFound([](AsyncWebServerRequest *r) { r->send(404, "text/plain", "404"); });
   server.begin();
-
-  // Watchdog: se o loop travar, o chip reinicia e as saídas voltam a LOW
-#if ESP_IDF_VERSION_MAJOR >= 5
-  esp_task_wdt_config_t wdt = {};
-  wdt.timeout_ms = WDT_TIMEOUT_S * 1000;
-  wdt.trigger_panic = true;
-  if (esp_task_wdt_reconfigure(&wdt) != ESP_OK) esp_task_wdt_init(&wdt);
-#else
-  esp_task_wdt_init(WDT_TIMEOUT_S, true);
-#endif
-  esp_task_wdt_add(NULL);
 }
 
+// loop(): só o que pode esperar (Wi-Fi, OTA, gravação da última torra, serial). O controle e a
+// página rodam nas próprias tarefas.
 void loop() {
-  esp_task_wdt_reset();
-  controlLoop();
-  server.handleClient();
-  wifiLoop();
+  uint32_t now = millis();
+  static uint32_t lastWifi = 0, lastLog = 0;
+  if (now - lastWifi >= WIFI_LOOP_MS) {
+    lastWifi = now;
+    wifiLoop();
+  }
 #if OTA_ENABLED
   otaLoop();
 #endif
-
-  static uint32_t lastLog = 0;
-  if (millis() - lastLog >= 1000) {
-    lastLog = millis();
-    if (USE_ET) Serial.printf("BT %6.1f  ET %6.1f  ", bt.c, et.c);
-    else Serial.printf("BT %6.1f  ", bt.c);
-    if (!bt.valid()) Serial.printf("(BT: %s, bruto 0x%08lX)  ", thermoFaultStr(bt), (unsigned long)bt.raw);
-    if (routineActive()) Serial.printf("[%s alvo %.1f] ", phaseName(rt.ph), rt.sp);
-    if (LOGGER_ONLY) Serial.println(roasting ? "[torra]" : "");
-#if HW_POPPER
-    else Serial.printf("motor %s  VMOT %4.1f V  heat %5.1f%%  %s%s\n", motorPin ? "ON " : "off", vmotV,
-                       heatOutPct, roasting ? "[torra] " : "", blockMsg ? blockMsg : "");
-#else
-    else Serial.printf("fan %3u%%  ZC %5.1f Hz  heat %5.1f%%  %s%s\n",
-                       fanOut, zcHz, heatOutPct, roasting ? "[torra] " : "", blockMsg ? blockMsg : "");
-#endif
+  lastRoastSaver();
+  if (now - lastLog >= 1000) {
+    lastLog = now;
+    logStatus();
   }
-  delay(1);
+  delay(10);
 }

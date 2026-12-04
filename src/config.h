@@ -186,6 +186,9 @@
 #define HEAT_CHECK_MAX_BT_C    100.0f  // só vale com o BT abaixo disso (acima, a pipoqueira pode estabilizar de verdade)
 #define REQUIRE_SENSOR_FOR_HEAT 1      // 1 = exige pelo menos um termopar válido para aquecer
 #define TC_FAULT_COUNT         3       // leituras ruins seguidas antes de declarar o termopar com falha
+#define TC_MEDIAN_N            5       // mediana das últimas N leituras (1 = sem filtro). Na torra de 04/12
+                                       // apareceram picos isolados de 5-20 °C acima de ~125 °C; com 5 leituras
+                                       // (1,5 s) descarta até 2 picos seguidos e atrasa só ~0,6 s
 #define CLIENT_TIMEOUT_MS      10000   // página sem comunicação -> resistência desarma
 #define COOLDOWN_TEMP_C        60.0f   // acima disso a fan não desliga (resfriamento)
 #define COOLDOWN_HYST_C        10.0f   // ...e o resfriamento só termina abaixo de 60 - 10 = 50 °C

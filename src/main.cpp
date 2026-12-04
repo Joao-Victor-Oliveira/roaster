@@ -49,6 +49,8 @@ struct Thermo {
   uint8_t fault = 0;    // bits: 1=aberto, 2=curto GND, 4=curto VCC, 0x80=sem comunicação
   uint8_t badCount = 0;
   uint32_t raw = 0;     // última palavra lida do MAX31855 (diagnóstico)
+  float hist[TC_MEDIAN_N];   // últimas leituras boas (c é a mediana delas)
+  uint8_t histN = 0, histI = 0;
   Thermo(const char *n, int pin) : name(n), cs(pin) {}
   bool valid() const { return badCount < TC_FAULT_COUNT && !isnan(c); }
 };
@@ -349,6 +351,25 @@ static uint32_t tcShiftIn(int cs, uint8_t bits) {
   return v;
 }
 
+// Leitura boa: entra no histórico e o valor usado (t.c) passa a ser a mediana das últimas
+// TC_MEDIAN_N. Picos isolados (ruído da resistência/rede, grão batendo na ponta) somem sem
+// chegar ao PID, ao RoR, ao gráfico e às travas
+static void thermoGood(Thermo &t, float c) {
+  t.hist[t.histI] = c;
+  t.histI = (t.histI + 1) % TC_MEDIAN_N;
+  if (t.histN < TC_MEDIAN_N) t.histN++;
+  float s[TC_MEDIAN_N];
+  for (uint8_t i = 0; i < t.histN; i++) {   // ordenação por inserção (no máximo 5 valores)
+    float x = t.hist[i];
+    int8_t j = i - 1;
+    while (j >= 0 && s[j] > x) { s[j + 1] = s[j]; j--; }
+    s[j + 1] = x;
+  }
+  t.c = t.histN & 1 ? s[t.histN / 2] : (s[t.histN / 2 - 1] + s[t.histN / 2]) / 2;
+  t.fault = 0;
+  t.badCount = 0;
+}
+
 static void readThermo(Thermo &t) {
   uint32_t v = tcShiftIn(t.cs, TC_CHIP == 6675 ? 16 : 32);
   t.raw = v;
@@ -361,9 +382,7 @@ static void readThermo(Thermo &t) {
     } else if (v & 0x04) {
       t.fault = 0x01;
     } else {
-      t.fault = 0;
-      t.c = (v >> 3) * 0.25f;
-      t.badCount = 0;
+      thermoGood(t, (v >> 3) * 0.25f);
       return;
     }
   } else if (v == 0 || v == 0xFFFFFFFF) {
@@ -371,13 +390,13 @@ static void readThermo(Thermo &t) {
   } else if (v & 0x10000) {
     t.fault = v & 0x07;
   } else {
-    t.fault = 0;
-    t.c = ((int16_t)(v >> 16) >> 2) * 0.25f;   // 14 bits com sinal, 0,25 °C/LSB
-    t.badCount = 0;
+    thermoGood(t, ((int16_t)(v >> 16) >> 2) * 0.25f);   // 14 bits com sinal, 0,25 °C/LSB
     return;
   }
   // Falha: tolera algumas leituras ruins (ruído do chaveamento) antes de invalidar
   if (t.badCount < 255) t.badCount++;
+  // Termopar declarado com falha: o histórico velho não se mistura com as leituras quando voltar
+  if (t.badCount >= TC_FAULT_COUNT) t.histN = t.histI = 0;
 }
 
 static const char *thermoFaultStr(const Thermo &t) {
@@ -538,8 +557,11 @@ static bool saveRequested;   // definido junto com a gravação da última torra
 // Ponto do registro no instante atMs. Se o segundo for o mesmo do último ponto, substitui o último
 // (o tempo do registro nunca repete nem volta).
 static void logSample(uint32_t atMs) {
+  // atMs pode vir uns ms antes do início (o "now" do loop é lido antes da carga detectada no mesmo
+  // ciclo): a diferença sem sinal daria ~4294967 s, que no uint16 vira 35127 s e travava o registro
+  int32_t dMs = (int32_t)(atMs - roastStartMs);
   LogPt p = {
-    (uint16_t)((atMs - roastStartMs) / 1000),
+    (uint16_t)(dMs > 0 ? dMs / 1000 : 0),
     toLog(bt.valid() ? bt.c : NAN),
     toLog(USE_ET && et.valid() ? et.c : NAN),
     toLog(spNow),
@@ -988,7 +1010,7 @@ static void controlOutputs(uint32_t now) {
   if (cmd.mode == MODE_AUTO) {
     spNow = cmd.setpoint;
   } else if (cmd.mode == MODE_PROFILE && roasting && prof.n >= 2 && !profileDone) {
-    float t = (now - roastStartMs) / 1000.0f;
+    float t = max((int32_t)(now - roastStartMs), (int32_t)0) / 1000.0f;
     if (t > prof.pts[prof.n - 1].t) {
       profileDone = true;
       cmd.heatOn = false;
@@ -1115,7 +1137,7 @@ static void controlLoop() {
 
   // Um ponto por segundo. Depois de um atraso grande, ressincroniza em vez de gravar a rajada de
   // pontos atrasados (que sairiam todos com o mesmo tempo e estragariam o RoR)
-  if (roasting && now - roastLastLogMs >= 1000) {
+  if (roasting && (int32_t)(now - roastLastLogMs) >= 1000) {
     if (now - roastLastLogMs >= 3000) roastLastLogMs = now - (now - roastStartMs) % 1000;
     else roastLastLogMs += 1000;
     logSample(roastLastLogMs);
